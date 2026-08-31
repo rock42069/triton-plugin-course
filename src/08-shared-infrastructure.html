@@ -1,0 +1,117 @@
+<p class="ch-eyebrow">Part II — Things to Keep in Mind · Chapter 08</p>
+<h1>Shared Infrastructure You Should Reuse</h1>
+<p class="ch-lede">The difference between a six-month backend and a three-year backend is mostly how much upstream code you reuse. This chapter is the inventory: the passes, pattern libraries, analyses, and layout machinery that Triton maintains for every backend — and an honest account of what reusing them costs.</p>
+
+<div class="rail">
+  <span class="stage">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage">TTIR</span><span class="arrow">→</span>
+  <span class="stage lit">TTGIR</span><span class="arrow">→</span>
+  <span class="stage lit">LLIR</span><span class="arrow">→</span>
+  <span class="stage">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>Three reuse surfaces dominate: the TritonGPU transform passes, the TritonGPU-to-LLVM conversion library with its <code>TargetInfoBase</code> extension point, and the linear-layout machinery.</li>
+<li>Underneath them sit free analyses — AxisInfo, Allocation, Membar — that would each take months to rebuild correctly.</li>
+<li>Reuse is a trade: you inherit upstream's improvements <em>and</em> upstream's churn. Both reference backends chose to pay; this chapter shows what they got.</li>
+</ul>
+</div>
+
+<h2>The map</h2>
+<p>Everything in this chapter lives under core <code>include/triton/</code> and <code>lib/</code> — not in any vendor directory. Orient yourself once:</p>
+
+<div class="figure">
+<div class="stack">
+  <div class="layer"><span>include/triton/Analysis/</span><span class="what">AxisInfo · Allocation · Membar · Alias · CallGraph</span></div>
+  <div class="drop">&nbsp;</div>
+  <div class="layer"><span>include/triton/Dialect/</span><span class="what">Triton · TritonGPU (+ Transforms) · TritonNvidiaGPU · Gluon</span></div>
+  <div class="drop">&nbsp;</div>
+  <div class="layer"><span>include/triton/Conversion/</span><span class="what">TritonToTritonGPU · TritonGPUToLLVM (the pattern library)</span></div>
+  <div class="drop">&nbsp;</div>
+  <div class="layer"><span>include/triton/Tools/</span><span class="what">LinearLayout · LayoutUtils · GenericSwizzling · PluginUtils</span></div>
+</div>
+<figcaption>The core tree. Your backend's C++ compiles against these headers; your <code>compiler.py</code> drives their passes through <code>triton._C.libtriton.passes</code>.</figcaption>
+</div>
+
+<p>The Python face of all this is defined in <code>python/src/passes.cc</code>: submodules <code>passes.common</code> (canonicalizer, CSE, inliner, SCCP, DCE), <code>passes.ttir</code>, <code>passes.ttgpuir</code>, <code>passes.convert</code> (scf→cf, cf→llvm, arith→llvm, reconcile casts), <code>passes.llvmir</code> (debug info), and <code>passes.gluon</code>. Your <code>compiler.py</code> is, in essence, a program written in this vocabulary — every <code>passes.ttgpuir.add_coalesce(pm)</code> you saw in Chapters 6 and 7 came from here, and your backend calls the same functions.</p>
+
+<h2>Surface 1: the TritonGPU transform passes</h2>
+<p>These are the target-agnostic optimizations in <code>lib/Dialect/TritonGPU/Transforms/</code>. Both vendors run most of them; each is available to you as a single line in <code>add_stages</code>.</p>
+
+<table>
+<thead><tr><th>Pass</th><th>What it buys you</th></tr></thead>
+<tbody>
+<tr><td><code>coalesce</code></td><td>Rewrites load/store layouts so consecutive threads touch consecutive addresses — the single largest memory-bandwidth win.</td></tr>
+<tr><td><code>remove-layout-conversions</code></td><td>Propagates layouts forward and backward to erase <code>convert_layout</code> ops; run it after anything that changes layouts.</td></tr>
+<tr><td><code>accelerate-matmul</code></td><td>Moves <code>tt.dot</code> into an MMA-style layout so it can lower to matrix instructions. (Both vendors customize the selection; the shared version is the template.)</td></tr>
+<tr><td><code>optimize-dot-operands</code></td><td>Improves how dot operands are staged (e.g., folding conversions into shared-memory loads).</td></tr>
+<tr><td><code>optimize-thread-locality</code></td><td>Reshapes reduction layouts so more of the reduction happens within one thread.</td></tr>
+<tr><td><code>reduce-data-duplication</code></td><td>Stops layouts from replicating the same element across many threads when it isn't profitable.</td></tr>
+<tr><td><code>reorder-instructions</code></td><td>Schedules independent ops apart to expose memory-latency overlap.</td></tr>
+<tr><td><code>F32DotTC</code></td><td>The tf32-style trick: emulates fp32 dots on lower-precision matrix units via split-and-correct.</td></tr>
+<tr><td><code>fuse-nested-loops</code> / <code>combine-tensor-select-and-if</code></td><td>Control-flow normalization that makes loops pipelinable and branches foldable.</td></tr>
+</tbody>
+</table>
+
+<p>Two pass <em>families</em> deserve their own mention. The <code>Pipeliner/</code> directory holds the shared software-pipelining stack — <code>assign-latencies</code> (estimate each op's latency), <code>schedule-loops</code> (assign ops to pipeline stages), and the <code>SoftwarePipeliner</code> with its <code>PipelineExpander</code> (rewrite the loop into prologue/kernel/epilogue with multi-buffered shared memory). NVIDIA drives it on every modern generation; AMD replaced it (Chapter 7) — it is reusable, not mandatory. The <code>WarpSpecialization/</code> directory (<code>AutomaticWarpSpecialization</code>, <code>PartitionScheduling</code>, <code>PartitionLoops</code>, <code>OptimizePartitionWarps</code>…) is the upstream producer/consumer warp partitioning machinery, usable wherever your hardware runs heterogeneous warp roles.</p>
+
+<div class="callout pitfall">
+<span class="co-label">Keep in mind</span>
+<p>Shared passes encode assumptions — most were battle-tested on exactly two architectures. <code>coalesce</code> assumes coalescing matters; <code>assign-latencies</code> assumes latencies roughly like a GPU's. Reuse first, measure, and only then consider replacing a pass — but when a pass fights your hardware persistently, replacing it is a sanctioned move with a worked example (AMD's pipeliner) to copy.</p>
+</div>
+
+<h2>Surface 2: the TritonGPUToLLVM pattern library and TargetInfoBase</h2>
+<p>Lowering TTGIR to LLVM dialect is the largest single body of code in any backend — unless you reuse <code>lib/Conversion/TritonGPUToLLVM/</code>, which contains target-agnostic conversion patterns for nearly every op: <code>ConvertLayoutOp</code>, <code>Elementwise</code>, <code>Reduce</code>, <code>Scan</code>, <code>Histogram</code>, <code>Gather</code>, <code>Memory</code>, <code>View</code>, <code>MakeRange</code>, <code>SPMD</code> (program-id ops), <code>Print</code>, <code>Assert</code>, <code>ControlFlow</code>, <code>FuncOp</code>, plus the shared <code>TypeConverter</code> that decides how a layout-annotated tensor becomes a struct of per-thread registers.</p>
+<p>How can a reduction lowering be target-agnostic when reductions use shuffles and barriers? Because every hardware-touching operation is routed through one abstract class: <code>TargetInfoBase</code> (<code>include/triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h</code>). The generic <code>ReduceOpToLLVM</code> pattern computes <em>what</em> to reduce and calls <code>targetInfo.warpReduce(...)</code> and <code>targetInfo.barrier(...)</code> for the <em>how</em>. Implement the how, inherit the what. The pure virtuals are a checklist of what Triton considers a GPU:</p>
+
+<pre><code><span class="cm">// synchronization</span>
+barrier(), clusterBarrier(), warpSync(), getAtomicSyncScope()
+<span class="cm">// cross-lane communication</span>
+shuffleXor(), shuffleUp(), shuffleIdx(), permute(), ballot(), warpReduce()
+<span class="cm">// memory</span>
+storeDShared(), loadDShared(), getSharedAddressSpace(), getAddressSpace()
+<span class="cm">// identity and services</span>
+programId(), getClusterCTAId(), getGlobalTimer(), getMulhiFuncName()
+printf(), assertFail(), supportVectorizedAtomics(), supportMaximumMinimum()
+</code></pre>
+
+<p>Plus overridable defaults where hardware differs in degree rather than kind: <code>getSharedMemoryBanks()</code> returns 32 unless you say otherwise; <code>supportLdMatrix</code>/<code>supportStMatrix</code> report whether you have matrix load/store instructions; <code>getReductionTreeArity</code> tunes reduction tree shape. NVIDIA's implementation lives in <code>third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/TargetInfo.cpp</code>, AMD's in the mirror location — read both before writing yours; they are the two existing answers to every method.</p>
+
+<div class="callout">
+<span class="co-label">The highest-leverage move</span>
+<p>For a SIMT-style target, implementing <code>TargetInfoBase</code> — a few dozen methods, each emitting a handful of intrinsics — buys you working lowering for loads, stores, reductions, scans, layout conversions, printf, and asserts. It is the best effort-to-capability ratio anywhere in this project. Pair it with <code>FMADotUtility.h</code>, which lowers <code>tt.dot</code> to plain fused-multiply-add loops: the cheapest path to a <em>correct</em> matmul on day one, replaced by real matrix-unit patterns at your leisure.</p>
+</div>
+
+<h2>Surface 3: linear layouts</h2>
+<p>Chapter 4 introduced linear layouts conceptually; here is why they are a reuse surface. <code>include/triton/Tools/LinearLayout.h</code> defines the algebra — layouts as linear maps over GF(2) from <code>(register, lane, warp, block)</code> coordinates to tensor offsets — and <code>LinearLayoutConversions</code> converts every named encoding (blocked, MMA, dot-operand, shared) into that common form. The consequence: the hard generic algorithms are written <em>once</em>, against linear layouts — <code>ConvertLayoutOp</code> lowering computes the data movement between any two layouts, and <code>GenericSwizzling</code> derives bank-conflict-free shared-memory arrangements — and work automatically for layouts that did not exist when they were written.</p>
+<p>For you this means: describe your hardware's register/lane/warp distribution as a linear layout (or a new encoding that converts to one) and the conversion machinery, swizzling, and the <code>triton-tensor-layout</code> inspection tool all work unmodified. When Intel asked upstream how systolic-array layouts should coexist with MMA layouts, the answer was exactly this: express them as additional linear layouts.</p>
+
+<h2>The free analyses</h2>
+<p>Beneath the passes sit analyses in <code>lib/Analysis/</code> that you get without asking:</p>
+<ul>
+<li><strong>AxisInfo</strong> — tracks divisibility, contiguity, and constancy of every value, seeded by the frontend's <code>tt.divisibility=16</code> argument hints (the <code>"D"</code> specialization from Chapter 5). This is what powers coalescing and vectorization: "these 8 consecutive addresses are contiguous and 16-byte aligned, so emit one 128-bit load." If you write any pass that widens or coalesces memory ops, consume AxisInfo rather than re-deriving alignment.</li>
+<li><strong>Allocation</strong> — computes shared-memory buffer lifetimes and packs them into minimal offsets. Both vendors' allocate-shared-memory passes are thin wrappers over it; the number it produces becomes <code>metadata["shared"]</code>, which your driver checks against the device limit.</li>
+<li><strong>Membar</strong> — inserts the minimal barriers between shared-memory accesses that alias, using Allocation's buffer information. Getting barrier insertion wrong produces the worst class of bug (rare, data-dependent corruption); this analysis is the reason you don't write it yourself.</li>
+</ul>
+
+<h2>What reuse costs: the fork ledger</h2>
+<p>Everything above is maintained by upstream at upstream's pace — which cuts both ways. The real projects give us the ledger. Intel's XPU backend reuses the TritonGPU dialect and its optimizations wholesale: it inherited pipelining, coalescing, and layout machinery for free, and in exchange runs a permanent, resourced workstream merging upstream changes — including migrations like the linear-layout transition, which reshaped TritonGPU internals under every backend built on it. Microsoft's triton-shared made the opposite bet: it lowers Triton IR to Linalg and never touches TritonGPU, so layout churn cannot break it — and in exchange it rebuilt pointer analysis, tiling, and every optimization itself, and gets nothing when upstream improves the GPU passes.</p>
+<p>There is no free position on this spectrum, but there is a sensible default:</p>
+
+<div class="callout">
+<span class="co-label">Decision guide</span>
+<p><strong>If your hardware is a SIMT GPU-alike</strong> — warps or wavefronts, shared local memory, cross-lane shuffles — reuse the TritonGPU stack: dialect, transform passes, pattern library via <code>TargetInfoBase</code>, linear layouts. You will resemble the two best-maintained backends in existence and every upstream improvement lands in your product. <strong>If it is a CPU, DSP, VLIW machine, or NPU without a warp concept</strong>, TritonGPU's vocabulary will fight you at every op; consider the Linalg/structured route instead — Chapter 11 walks through the projects that took it and what became of them.</p>
+</div>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li>Your <code>compiler.py</code> composes upstream passes from <code>passes.common/ttir/ttgpuir/convert/llvmir</code>; most of a GPU backend's pipeline is these, in the order Chapters 6–7 demonstrated.</li>
+<li><code>TargetInfoBase</code> + the TritonGPUToLLVM pattern library is the highest-leverage reuse: implement the hardware primitives, inherit the lowering of nearly every op. <code>FMADotUtility</code> gets <code>tt.dot</code> correct before it is fast.</li>
+<li>Linear layouts are the lingua franca — express your distribution in them and conversion, swizzling, and tooling come free.</li>
+<li>AxisInfo, Allocation, and Membar are the analyses you should never rebuild.</li>
+<li>Reuse means inheriting churn; forking means inheriting silence. GPU-alikes should reuse; non-SIMT targets should weigh the Linalg route.</li>
+</ul>
+</div>

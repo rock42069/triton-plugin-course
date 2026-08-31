@@ -1,0 +1,147 @@
+<p class="ch-eyebrow">Part I — Fundamentals · Chapter 02</p>
+<h1>The Compilation Journey</h1>
+<p class="ch-lede">The fastest way to understand what a backend must do is to watch one kernel travel the whole distance — from a decorated Python function to a binary loaded on the device. This chapter walks that path through the actual code in <code>python/triton/compiler/compiler.py</code>, pausing at every point where your future backend gets a say.</p>
+
+<div class="rail">
+  <span class="stage lit">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage lit">TTIR</span><span class="arrow">→</span>
+  <span class="stage lit">TTGIR</span><span class="arrow">→</span>
+  <span class="stage lit">LLIR</span><span class="arrow">→</span>
+  <span class="stage lit">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>Compilation is orchestrated by one function, <code>triton.compile()</code>: pick a backend, compute a cache key, then run the backend's <strong>stages</strong> in order.</li>
+<li>Stages communicate through a shared, mutable <strong>metadata dict</strong> — the side channel that carries facts like shared-memory usage from the compiler to the launcher.</li>
+<li>Everything is observable: every stage's output is dumped to the cache (and optionally to disk), and every stage can be overridden with hand-edited IR.</li>
+</ul>
+</div>
+
+<h2>From decorator to compile()</h2>
+<p>When you write <code>@triton.jit</code>, nothing is compiled. The decorator wraps your function in a <code>JITFunction</code>, which waits until the first real call — <code>add_kernel[grid](x, y, out, n, BLOCK=1024)</code> — to inspect the argument types, build a <em>signature</em>, and hand everything to <code>triton.compile()</code>. The unit of compilation is one function with one concrete signature: change <code>fp32</code> to <code>fp16</code>, or a <code>constexpr</code> like <code>BLOCK</code>, and you get a separate compilation with a separate cache entry.</p>
+<p>The source arrives wrapped in an <code>ASTSource</code>, which knows how to turn the Python AST into the first IR. Its two important members tell you the shape of the whole system:</p>
+<ul>
+<li><code>ext = "ttir"</code> — the name of the first stage this source produces.</li>
+<li><code>make_ir(...)</code> — calls the AST walker (<code>ast_to_ttir</code>) to emit Triton IR.</li>
+</ul>
+<p>There is a second source type, <code>IRSource</code>, that wraps a <code>.ttir</code> or <code>.ttgir</code> file instead of a Python function. Keep it in mind — we will see below why it is a gift to backend developers.</p>
+
+<h2>Choosing the backend</h2>
+<p><code>compile(src, target, options)</code> begins by asking the runtime what it is compiling <em>for</em>. If no target was passed explicitly, it uses <code>driver.active.get_current_target()</code> — the active driver reports a <code>GPUTarget</code> like <code>("cuda", 90, 32)</code> or <code>("hip", "gfx942", 64)</code>. Then <code>make_backend(target)</code> scans every discovered backend and keeps the ones whose <code>supports_target(target)</code> returns true. Exactly one must match; zero or two is an error. This is the moment your plugin enters the pipeline: if your driver reported <code>GPUTarget("mydev", ...)</code> and your compiler's <code>supports_target</code> claims it, everything that follows runs your code.</p>
+<p>Next the backend normalizes options: <code>backend.parse_options(dict)</code> converts the loose kwargs dict (plus anything the source itself requests) into a frozen options dataclass — <code>CUDAOptions</code> or <code>HIPOptions</code> in the in-tree backends. This is where defaults live (<code>num_warps=4</code>, <code>num_stages=3</code>) and where illegal combinations are rejected early (e.g. NVIDIA refuses <code>num_ctas &gt; 1</code> before Hopper).</p>
+
+<h2>The cache key: correctness by construction</h2>
+<p>Before doing any work, Triton computes where the result would live. The key, built in <code>python/triton/runtime/cache.py</code>, concatenates every input that could change the output, then hashes it:</p>
+
+<pre><code>key = f"{triton_key()}-{src.hash()}-{backend.hash()}-{options.hash()}-{str(sorted(env_vars.items()))}"
+hash = sha256(key)
+</code></pre>
+
+<p>Read the pieces: <code>triton_key()</code> covers the compiler itself (so upgrading Triton invalidates everything), <code>src.hash()</code> covers your kernel source and signature, <code>backend.hash()</code> covers the toolchain (NVIDIA returns <code>ptxas</code> version + arch — a new CUDA toolkit means a recompile), <code>options.hash()</code> covers the frozen options dataclass, and the env-vars term covers the debug knobs that alter codegen. If a JSON metadata file already exists under this hash and <code>TRITON_ALWAYS_COMPILE</code> is off, compilation ends here: a <code>CompiledKernel</code> is rebuilt straight from cached files, and none of your backend's stage code runs at all.</p>
+
+<div class="callout pitfall">
+<span class="co-label">Keep in mind</span>
+<p>Two rules follow directly from this design, and both will bite your backend if ignored. First, <em>everything that affects your generated code must feed the cache key</em> — your toolchain version belongs in <code>backend.hash()</code>, your tuning flags in the options dataclass. A forgotten input means stale binaries served from cache. Second, everything a stage writes into <code>metadata</code> ends up in a JSON file — so it must be JSON-serializable, and it must be enough to launch the kernel without recompiling.</p>
+</div>
+
+<h2>Stages: the backend's table of contents</h2>
+<p>On a cache miss, the orchestrator asks the backend for its pipeline — as data, not code:</p>
+
+<pre><code>stages = {}
+backend.add_stages(stages, options, src.language)
+<span class="cm"># NVIDIA fills:  {"ttir": ..., "ttgir": ..., "llir": ..., "ptx": ..., "cubin": ...}</span>
+<span class="cm"># AMD fills:     {"ttir": ..., "ttgir": ..., "llir": ..., "amdgcn": ..., "hsaco": ...}</span>
+</code></pre>
+
+<p>Each key is a file extension; each value is a callable <code>compile_ir(module, metadata)</code> that transforms the previous stage's module into this stage's. The orchestrator then finds where to start: <code>first_stage = list(stages.keys()).index(src.ext)</code>. For an <code>ASTSource</code> that is the beginning. For an <code>IRSource</code> the start moves forward — feed <code>compile()</code> a <code>.ttgir</code> file and the ttir and ttgir stages are skipped entirely, and your hand-written TTGIR flows straight into <code>make_llir</code>.</p>
+
+<div class="callout">
+<span class="co-label">Why this matters to you</span>
+<p><code>IRSource</code> is the backend developer's fast loop. While bringing up your lowering, you can write a tiny <code>.ttgir</code> file exercising exactly one op, compile it directly, and inspect what your backend emits — no Python frontend, no layout assignment, no interference from the middle-end. Most IR-level tests in the tree work this way.</p>
+</div>
+
+<p>Then comes the loop that <em>is</em> the compiler:</p>
+
+<pre><code><span class="kw">for</span> ext, compile_ir <span class="kw">in</span> list(stages.items())[first_stage:]:
+    next_module = compile_ir(module, metadata)   <span class="cm"># run one stage</span>
+    fn_cache_manager.put(next_module, f"{name}.{ext}")  <span class="cm"># dump its output</span>
+    module = next_module
+</code></pre>
+
+<p>Notice what is passed alongside the module: <code>metadata</code>, one ordinary dict shared by every stage. It starts seeded with the hash, the target, and every option field; stages then append what they learn. The TTGIR stage records tensor-descriptor metadata; the LLIR stage records <code>shared</code> (bytes of shared memory), <code>num_warps</code> (which warp specialization may have changed!), and scratch-buffer sizes; the PTX stage records the mangled kernel <code>name</code>. This dict is the <em>only</em> channel from compile time to launch time — at the end it is serialized to <code>&lt;name&gt;.json</code> next to the binary, and the driver reads it to configure every launch.</p>
+
+<h2>Watching the kernel transform</h2>
+<p>Here is the vector-add kernel from Chapter 1 at its first two stops. Fresh out of the frontend, TTIR mirrors the Python line for line — tensors have <em>no layout</em>, and nothing says "GPU":</p>
+
+<p class="code-title">add_kernel.ttir (excerpt)</p>
+<pre><code>tt.func public @add_kernel(%arg0: !tt.ptr&lt;f32&gt;, %arg1: !tt.ptr&lt;f32&gt;, %arg2: !tt.ptr&lt;f32&gt;, %arg3: i32) {
+  %0 = tt.get_program_id x : i32
+  %1 = arith.muli %0, %c1024_i32 : i32
+  %2 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor&lt;1024xi32&gt;
+  %3 = tt.splat %1 : i32 -&gt; tensor&lt;1024xi32&gt;
+  %4 = arith.addi %3, %2 : tensor&lt;1024xi32&gt;
+  %5 = tt.splat %arg3 : i32 -&gt; tensor&lt;1024xi32&gt;
+  %6 = arith.cmpi slt, %4, %5 : tensor&lt;1024xi32&gt;
+  %7 = tt.splat %arg0 : !tt.ptr&lt;f32&gt; -&gt; tensor&lt;1024x!tt.ptr&lt;f32&gt;&gt;
+  %8 = tt.addptr %7, %4 : tensor&lt;1024x!tt.ptr&lt;f32&gt;&gt;, tensor&lt;1024xi32&gt;
+  %9 = tt.load %8, %6 : tensor&lt;1024x!tt.ptr&lt;f32&gt;&gt;
+  ...
+}
+</code></pre>
+
+<p>One stage later, in TTGIR, the computation is identical but every tensor type has grown a layout attribute, and the module header records the launch geometry:</p>
+
+<p class="code-title">add_kernel.ttgir (excerpt)</p>
+<pre><code>#blocked = #ttg.blocked&lt;{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}&gt;
+module attributes {ttg.num-warps = 4 : i32, ttg.num-ctas = 1 : i32, ttg.target = "cuda:90"} {
+  tt.func public @add_kernel(...) {
+    ...
+    %9 = tt.load %8, %6 : tensor&lt;1024x!tt.ptr&lt;f32&gt;, #blocked&gt;
+    ...
+  }
+}
+</code></pre>
+
+<p>That <code>#blocked</code> attribute — each thread holds 4 consecutive floats, 32 threads per warp, 4 warps — is the hardware mapping Chapter 1 promised the compiler would make. From here, the LLIR stage lowers each op through conversion patterns into the <code>llvm</code> dialect and hands the result to LLVM proper; the final stages leave MLIR altogether and drive the vendor toolchain.</p>
+
+<div class="figure">
+<div class="stack">
+  <div class="layer"><span>ASTSource → <strong>ttir</strong></span><span class="what">Python AST walked into tensor ops; no layouts, no hardware</span></div>
+  <div class="drop">▼ &nbsp;convert-triton-to-tritongpu + backend TTGIR passes</div>
+  <div class="layer hot"><span><strong>ttgir</strong></span><span class="what">layouts assigned; pipelining, matmul acceleration, all the real optimization</span></div>
+  <div class="drop">▼ &nbsp;conversion patterns + shared-memory allocation</div>
+  <div class="layer"><span><strong>llir</strong></span><span class="what">LLVM IR with target intrinsics; metadata learns <code>shared</code>, scratch sizes</span></div>
+  <div class="drop">▼ &nbsp;LLVM codegen / vendor toolchain</div>
+  <div class="layer"><span><strong>ptx → cubin</strong> &nbsp;(NVIDIA) &nbsp;·&nbsp; <strong>amdgcn → hsaco</strong> &nbsp;(AMD)</span><span class="what">assembly, then the loadable binary — <code>ptxas</code> on one side, LLVM + lld on the other</span></div>
+</div>
+<figcaption>The stage sequence as the two in-tree backends define it. Your backend chooses its own extensions and its own number of stages — the orchestrator only cares that each maps to a callable.</figcaption>
+</div>
+
+<h2>Dumps and overrides: the escape hatches</h2>
+<p>Because every stage output is <code>put()</code> into the cache directory, a compiled kernel leaves a complete paper trail: <code>add_kernel.ttir</code>, <code>.ttgir</code>, <code>.llir</code>, <code>.ptx</code>, <code>.cubin</code>, <code>.json</code>, side by side. Two knobs make the trail actionable:</p>
+<ul>
+<li><code>TRITON_KERNEL_DUMP=1</code> additionally writes each stage to a dump directory (<code>TRITON_DUMP_DIR</code>) — and for NVIDIA even disassembles the cubin to <code>.sass</code> so you can read the final machine code.</li>
+<li><code>TRITON_KERNEL_OVERRIDE=1</code> runs the trail in reverse: before each stage, the orchestrator looks for a matching file in the override directory and, if present, <em>parses it instead of using the previous stage's output</em>. Edit the dumped <code>.ttgir</code> by hand, re-run, and your edit flows through the rest of the pipeline. (A stage can also set <code>metadata["ir_override"]</code> to a file path for the same effect, programmatically.)</li>
+</ul>
+<p>The combination — dump, edit, override — is the standard workflow for answering "would the kernel be faster if the IR looked like <em>this</em>?" without touching a single pass. Compile times are also measured for you: a <code>CompileTimer</code> records per-stage microseconds, and a process-wide compilation listener (<code>knobs.compilation.listener</code>) receives the timings plus cache-hit information, which is how build farms and profilers watch Triton compile.</p>
+
+<h2>CompiledKernel: the hand-off to the driver</h2>
+<p>When the loop finishes, the orchestrator writes <code>metadata</code> to JSON and constructs a <code>CompiledKernel</code>. Three things happen in and around that constructor, and each touches backend code:</p>
+<ul>
+<li><strong>Metadata is packed.</strong> <code>backend.pack_metadata(metadata)</code> extracts the fields the launcher needs at every launch, in a fixed order — both in-tree backends return <code>(num_warps, num_ctas, shared)</code>. This tuple is passed to your launcher on every single kernel call, so it should be small.</li>
+<li><strong>The asm dict is exposed.</strong> <code>kernel.asm</code> maps each stage extension to its text or bytes — the user-facing API behind every "show me the PTX" snippet, with lazy extras like <code>asm["sass"]</code> computed on demand.</li>
+<li><strong>Handles are created lazily.</strong> Nothing touches the device until the first launch. Then <code>_init_handles()</code> checks that <code>metadata.shared</code> fits under the device's <code>max_shared_mem</code>, calls <code>driver.utils.load_binary(name, kernel, shared, device)</code> — which returns the module handle, function handle, register count, and spill count — and instantiates <code>driver.launcher_cls(src, metadata)</code>, the object that will actually issue launches. Chapter 9 dissects this runtime half.</li>
+</ul>
+<p>From here on, calling the kernel is a dict lookup and a launcher call. The compiler's work product is exactly two artifacts: <em>a binary and a metadata dict</em>. Every backend, however exotic its hardware, ends up producing just that pair — which is why the contract in Chapter 5 is as small as it is.</p>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li><code>compile()</code> = pick backend by <code>GPUTarget</code> → parse options → cache key → run the backend's <code>stages</code> dict in order.</li>
+<li>Stages are callables keyed by file extension; a shared <code>metadata</code> dict is the only channel between compile time and launch time, and it must stay JSON-serializable.</li>
+<li>The cache key must cover everything that affects codegen — source, toolchain, options, env vars. Your backend contributes via <code>hash()</code> and its options dataclass.</li>
+<li>Dumps, overrides, and <code>IRSource</code> let you inspect and inject IR at any stage — learn this loop before writing any backend code.</li>
+</ul>
+</div>

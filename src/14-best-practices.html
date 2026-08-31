@@ -1,0 +1,97 @@
+<p class="ch-eyebrow">Part III — Writing Your Plugin · Chapter 14</p>
+<h1>Best Practices, Testing, and Shipping</h1>
+<p class="ch-lede">A backend that compiles kernels is a prototype; a backend people can depend on has a test pyramid, a CI story, a versioning discipline, and documentation. This closing chapter collects the operational practices the surviving third-party backends converged on — mostly by learning them the hard way.</p>
+
+<div class="rail">
+  <span class="stage">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage">TTIR</span><span class="arrow">→</span>
+  <span class="stage">TTGIR</span><span class="arrow">→</span>
+  <span class="stage">LLIR</span><span class="arrow">→</span>
+  <span class="stage">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>Test at four levels: lit/FileCheck on passes, IR-stage tests, upstream's Python suite on your device, and end-to-end workloads. Every serious backend ships its own <code>&lt;name&gt;-opt</code>.</li>
+<li>CI needs two spines: a required job against your pinned Triton, and a canary job against upstream <code>main</code> — because upstream tests external backends nightly at best and never gates on them.</li>
+<li>Ship like the ecosystem expects: pinned hashes bumped deliberately, wheels matched to Triton releases, proton supported, an ARCHITECTURE.md that explains your decisions.</li>
+</ul>
+</div>
+
+<h2>The testing pyramid</h2>
+
+<h3>Level 1: lit + FileCheck on your passes</h3>
+<p>The foundation is the same one upstream uses: small <code>.mlir</code> files run through an opt tool, with <code>FileCheck</code> asserting on the output. This is why every serious project ships its own opt binary — <code>triton-shared-opt</code>, <code>triton-linalg-opt</code> — and yours is <code>mydev-opt</code>. Building it is nearly free: upstream's <code>triton-opt</code> links every library registered via <code>add_triton_library</code> (the global <code>TRITON_LIBS</code> property), and its registration header, <code>bin/RegisterTritonDialects.h</code>, is the pattern to copy. Adding your backend to an opt tool is two lines in that scheme:</p>
+
+<pre><code>mlir::triton::mydev::registerTritonMyDevPasses();   <span class="cm">// alongside the other register*() calls</span>
+registry.insert&lt;mlir::triton::mydev::MyDevDialect&gt;();  <span class="cm">// alongside the other dialects</span>
+</code></pre>
+
+<p>(The alternative, if you distribute passes as a shared library on the Triton 3.7 extension path, is the dlopen route: <code>TRITON_PLUGIN_PATHS</code> plus <code>tritonGetPluginInfo</code>, which <code>triton-opt</code> picks up through its <code>loadedPlugins</code> loop without touching the header.) Test files follow upstream's <code>test/lit.cfg.py</code> conventions — <code>.mlir</code> suffixes, <code>RUN:</code> lines, and <code>FILECHECK_OPTS=--enable-var-scope</code> so CHECK variables don't leak between test cases:</p>
+
+<p class="code-title">test/MyDev/accelerate-matmul.mlir</p>
+<pre><code><span class="cm">// RUN: mydev-opt %s -mydev-accelerate-matmul | FileCheck %s</span>
+
+<span class="cm">// CHECK: #[[MMA:.*]] = #mydev.mma&lt;{...}&gt;</span>
+<span class="cm">// CHECK: tt.dot {{.*}} : {{.*}} -&gt; tensor&lt;128x128xf32, #[[MMA]]&gt;</span>
+</code></pre>
+
+<p>Write these <em>as you write each pass</em>, not after. A pass without a lit test is a pass you cannot refactor when an upstream rebase forces you to — and Chapter 10 promised you it will.</p>
+
+<h3>Level 2: stage-level tests through the real pipeline</h3>
+<p>Chapter 2's detail about <code>IRSource</code> pays off here: <code>triton.compile()</code> accepts a path to a <code>.ttir</code> or <code>.ttgir</code> file, looks up its extension in your stages dict, and starts <em>after</em> that stage. That lets you pin a known TTGIR input and test your entire lowering-to-binary tail in one shot, without the Python frontend's variability. For checks on Python-authored kernels, upstream's <code>python/triton/_filecheck.py</code> harness compiles a <code>@triton.jit</code> function and FileChecks the resulting IR — it drives the backend through <code>get_codegen_implementation</code> and <code>get_module_map</code>, so it works for any backend that implements the contract, including yours.</p>
+
+<h3>Level 3: upstream's Python unit suite, on your device</h3>
+<p>The <code>python/test/unit</code> tree is the de facto conformance suite for the Triton language: thousands of parameterized cases over dtypes, shapes, and ops. Intel runs the <em>full</em> upstream suite on XPU as its bar (<code>make test</code> in their tree). Adopt the same posture from your first working milestone: run the suite, record the pass/skip/xfail counts, and treat the xfail list as your public feature matrix. A skip list is honest; a suite you don't run is a correctness bug inventory you haven't opened yet.</p>
+
+<h3>Level 4: end-to-end workloads</h3>
+<p>Three tiers, in increasing order of ecosystem weight: the upstream <strong>tutorials</strong> (vector add through fused attention — your Chapter 12 milestones map onto them directly), <strong>performance tracking</strong> with <code>do_bench</code> via the benchmarker your driver returns, so perf regressions fail CI rather than surprise users, and the <strong>PyTorch Inductor test suites</strong> — the bar that matters commercially, since <code>torch.compile</code> is how most Triton kernels reach your hardware. Intel gates on Inductor suites; Meta's MTIA paper measures success as Inductor-generated kernels matching hand-written ones. When your backend passes Inductor's suites, you have a product.</p>
+
+<h2>CI design</h2>
+<p>The upstream reality you are designing around: external backends are tested nightly at best, and <em>regressions do not block upstream wheels</em>. Nobody gates on you, so you must gate on yourself. The convergent design has three legs:</p>
+<ul>
+<li><strong>A required job against your pinned Triton.</strong> Every PR builds against <code>triton-hash.txt</code> and runs levels 1–3. This is your merge gate.</li>
+<li><strong>A canary job against upstream <code>main</code>.</strong> Scheduled daily, allowed to fail, loudly reported. This converts "surprise breakage at rebase time" into a steady drip of small, attributable fixes — the single highest-leverage CI habit for surviving churn (Chapter 10).</li>
+<li><strong>Per-arch runners.</strong> Layouts, pass gates, and instruction selection all branch on arch; a backend tested on one chip generation is untested on the others. FlagTree provisions CI runners per vendor backend; Intel maintains dedicated XPU runner pools. Budget real hardware for CI as a first-class cost.</li>
+</ul>
+
+<h2>Versioning and distribution</h2>
+<p>Pin <em>both</em> hashes, together, in one commit: your <code>triton-hash.txt</code> and the LLVM hash that Triton commit builds against (upstream pins LLVM in <code>cmake/llvm-hash.txt</code>; your build inherits it, and your own C++ compiles against that exact MLIR API). Bumping the Triton pin without acknowledging the LLVM delta underneath it is how "small rebase" turns into a week. Make the bump a ritual: a scheduled PR that moves the pin, runs the full pyramid, and carries the fixes — never a drive-by.</p>
+<p>For distribution, match your releases to Triton's. Users get Triton pinned by PyTorch; a wheel that only works against an unreleased upstream commit helps no one. The end state to aim at is the entry-point wheel: your package declares <code>triton.backends</code> entry points, so <code>pip install triton-mydev</code> followed by <code>import triton</code> discovers you with no environment variables — and the Triton 3.7 extension APIs are extending the same self-registration to compiled passes and dialects. Until your build matrix supports that, a documented source build against the pin (the triton-shared model) is respectable; a half-working wheel is not.</p>
+
+<h2>Instrumentation good citizenship</h2>
+<p>Chapter 9 covered the mechanics; here is the policy: <strong>support proton before anyone asks.</strong> The full cost is the <code>instrumentation = None</code> class attribute, the two <code>instrumentation.patch(...)</code> call sites in your LLIR stage plus <code>load_dialects</code>, the <code>profile_scratch_size/align</code> metadata and launcher-side scratch allocation, <code>get_target_name</code>, and a proton-to-LLVM conversion for your target in the proton dialect tree. A day or two of work — and the difference between users profiling their slow kernels themselves versus filing "it's slow" issues against you. Similarly, honor <code>TRITON_INSTRUMENTATION_MODE</code> gracefully: implement the sanitizers your hardware can support (both vendors gate them per-arch), and fail with a clear "not supported on mydev" rather than a crash for the rest.</p>
+
+<h2>Documentation and community</h2>
+<p>Write an <code>ARCHITECTURE.md</code> in the mold of Intel's: your pipeline stages and dialects, which upstream passes you reuse versus replace and <em>why</em>, and — the one decision every backend forgets to write down — your <strong>runtime-interop choice</strong>. Intel documented why they launch through SYCL (PyTorch interop) rather than a lower-level runtime; that paragraph preempts the most common architectural question your users and contributors will have.</p>
+<p>Then participate. The community meetup notes live in-tree under <code>docs/meetups/</code> and are where interface changes get socialized before they land — the 3.7 extension interface, the entry-point migration, and the triton-shared handoff were all visible there first. Target-independent passes you build (a generic layout hoist, a TTIR cleanup) belong in <code>triton-lang/triton-ext</code>, which upstream explicitly treats as the proving ground for passes headed in-tree — Intel already routes passes through it. Upstreaming what isn't proprietary is not altruism; every line accepted upstream is a line removed from your rebase burden.</p>
+
+<h2>The ship checklist</h2>
+<table>
+<thead><tr><th>Area</th><th>Done means</th></tr></thead>
+<tbody>
+<tr><td>Contract</td><td><code>name.conf</code>; one concrete <code>BaseBackend</code> with <code>supports_target</code>, <code>hash</code>, <code>parse_options</code>, <code>add_stages</code>, <code>load_dialects</code>, <code>get_module_map</code>, <code>get_codegen_implementation</code>, <code>pack_metadata</code>, <code>binary_ext</code>, <code>get_target_name</code>, <code>instrumentation</code> attr; one concrete driver with <code>utils</code>, <code>launcher_cls</code>, <code>is_active</code>, <code>get_current_target</code>, <code>get_benchmarker</code></td></tr>
+<tr><td>Metadata</td><td>LLIR stage writes <code>shared</code>, <code>num_warps</code>, <code>global_scratch_size/align</code>, <code>profile_scratch_size/align</code>, <code>tensordesc_meta</code>; binary stage writes <code>name</code></td></tr>
+<tr><td>Native</td><td>Dialect + passes via <code>add_triton_library</code>; <code>add_triton_plugin</code> exporting <code>init_triton_mydev</code>; <code>TargetInfoBase</code> implemented; FMA dot fallback wired</td></tr>
+<tr><td>Testing</td><td><code>mydev-opt</code> + lit tests per pass; stage tests via <code>IRSource</code>; upstream unit suite running with a published skip/xfail list; tutorials + <code>do_bench</code> perf tracking; Inductor suites on the roadmap</td></tr>
+<tr><td>CI</td><td>Required pinned-Triton job; upstream-<code>main</code> canary; runners per supported arch; perf regression gate</td></tr>
+<tr><td>Versioning</td><td><code>triton-hash.txt</code> + LLVM hash pinned and bumped together on a ritual cadence; releases matched to Triton releases; entry-point self-registration or documented source build</td></tr>
+<tr><td>Ecosystem</td><td>Proton supported; sanitizers handled or cleanly refused; cache keys cover every code-affecting input</td></tr>
+<tr><td>Docs</td><td><code>ARCHITECTURE.md</code> with pipeline, reuse-vs-replace rationale, runtime-interop decision; a quickstart that goes from clone to vector-add</td></tr>
+</tbody>
+</table>
+
+<h2>Where to go from here</h2>
+<p>Three closing directions. First, <strong>read the two in-tree backends end to end</strong> — not as this course excerpted them, but top to bottom: <code>third_party/nvidia</code> and <code>third_party/amd</code> are the complete, living answer key to every question this course raised, and they change monthly in instructive ways. Second, <strong>join the community</strong>: the meetup notes in <code>docs/meetups/</code>, the <a href="https://github.com/triton-lang/triton">triton-lang/triton</a> issue tracker, and <a href="https://github.com/triton-lang/triton-ext">triton-ext</a> are where the plugin interface's future is being negotiated right now, by people building exactly what you are building. Third, <strong>start</strong> — vector add on your target, this week, and grow it through the Chapter 12 milestones. For the theory underneath the practice, two papers reward the time: the Linear Layouts paper (<a href="https://arxiv.org/abs/2505.23819">arXiv:2505.23819</a>) for the algebra that unified Triton's layout system, and Triton for MTIA (<a href="https://arxiv.org/abs/2608.00325">arXiv:2608.00325</a>) for what a production third-party backend looks like at scale.</p>
+<p>The gap between "Triton runs on our hardware" and "our hardware runs the ML ecosystem" is exactly the material in these fourteen chapters. Go build the backend.</p>
+
+<div class="checkpoint">
+<h3>Checkpoint — and course's end</h3>
+<ul>
+<li>Four test levels: lit via your own <code>mydev-opt</code>, IR-stage tests via <code>IRSource</code>, upstream's unit suite as your conformance bar, Inductor as your ecosystem bar.</li>
+<li>Gate on yourself: required pinned job, upstream-main canary, per-arch runners — upstream will not gate for you.</li>
+<li>Pin Triton and LLVM hashes together; bump them as a ritual; ship wheels matched to Triton releases.</li>
+<li>Support proton, write the ARCHITECTURE.md, upstream what's target-independent — the ecosystem work is what makes a backend a product.</li>
+</ul>
+</div>

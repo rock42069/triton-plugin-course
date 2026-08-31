@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>07. Inside the AMD Backend · Writing a Third-Party Triton Backend</title>
+<meta name="description" content="A course on building third-party Triton compiler backend plugins.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Source+Serif+4:ital,opsz,wght@0,8..60,400..700;1,8..60,400..700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../css/course.css">
+</head>
+<body>
+<button class="menu-btn" aria-label="Toggle chapter list">☰ Chapters</button>
+<div class="shell">
+<nav class="sidebar" aria-label="Chapters"><a class="brand" href="../index.html"><span class="trident">Ψ</span> Writing a Third-Party<br>Triton Backend<small>A course on the Triton plugin system</small></a><div class="nav-part"><p class="nav-part-label">Part I — Fundamentals</p><ol><li><a href="../chapters/01-why-triton.html"><span class="chno">01</span>What Triton Is, and Why Backends Exist</a></li><li><a href="../chapters/02-compilation-journey.html"><span class="chno">02</span>The Compilation Journey</a></li><li><a href="../chapters/03-mlir-crash-course.html"><span class="chno">03</span>Just Enough MLIR</a></li><li><a href="../chapters/04-tritongpu-dialect.html"><span class="chno">04</span>The TritonGPU Dialect and Layouts</a></li><li><a href="../chapters/05-backend-contract.html"><span class="chno">05</span>The Backend Contract</a></li></ol></div><div class="nav-part"><p class="nav-part-label">Part II — Things to Keep in Mind</p><ol><li><a href="../chapters/06-nvidia-backend.html"><span class="chno">06</span>Inside the NVIDIA Backend</a></li><li><a class="current" href="../chapters/07-amd-backend.html"><span class="chno">07</span>Inside the AMD Backend</a></li><li><a href="../chapters/08-shared-infrastructure.html"><span class="chno">08</span>Shared Infrastructure You Should Reuse</a></li><li><a href="../chapters/09-runtime-driver.html"><span class="chno">09</span>The Runtime Side: Drivers and Launchers</a></li><li><a href="../chapters/10-upstream-churn.html"><span class="chno">10</span>Living with Upstream</a></li></ol></div><div class="nav-part"><p class="nav-part-label">Part III — Writing Your Plugin</p><ol><li><a href="../chapters/11-ecosystem-tour.html"><span class="chno">11</span>A Tour of Real Third-Party Backends</a></li><li><a href="../chapters/12-scaffold.html"><span class="chno">12</span>Scaffolding Your Plugin, Step by Step</a></li><li><a href="../chapters/13-optimization-playbook.html"><span class="chno">13</span>The Optimization Playbook</a></li><li><a href="../chapters/14-best-practices.html"><span class="chno">14</span>Best Practices, Testing, and Shipping</a></li></ol></div></nav><div class="main"><main class="content"><p class="ch-eyebrow">Part II — Things to Keep in Mind · Chapter 07</p>
+<h1>Inside the AMD Backend</h1>
+<p class="ch-lede">One reference implementation shows you a design; two show you which parts of it were structure and which were choice. The AMD backend answers the same questions as NVIDIA's with different hardware — different warp size, different matrix units, different memory tricks — and the differences are a map of exactly where your backend gets to disagree.</p>
+
+<div class="rail">
+  <span class="stage">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage">TTIR</span><span class="arrow">→</span>
+  <span class="stage lit">TTGIR</span><span class="arrow">→</span>
+  <span class="stage lit">LLIR</span><span class="arrow">→</span>
+  <span class="stage lit">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>AMD keeps the same stage skeleton (ttir → ttgir → llir → amdgcn → hsaco) and much of the shared pass front, but replaces the pipeliner, the layout-motion strategy, and the entire binary toolchain.</li>
+<li>Two patterns unique to this backend repay study: per-architecture feature predicates, and a frontend <em>argument specialization</em> that unlocks a hardware addressing mode.</li>
+<li>Where NVIDIA shells out to ptxas, AMD links LLVM's assembler and ELF linker directly into the plugin — a full in-process toolchain.</li>
+</ul>
+</div>
+
+<h2>The shape of the plugin</h2>
+<p>Structurally, <code>third_party/amd</code> is the same animal as <code>third_party/nvidia</code>: a <code>backend/</code> directory with the Python contract, <code>include/</code> + <code>lib/</code> with one dialect (<code>TritonAMDGPU</code>) and its transform and lowering libraries, and a nanobind file, <code>python/triton_amd.cc</code>, defining <code>init_triton_amd</code>.</p>
+
+<div class="figure">
+<div class="stack">
+  <div class="layer"><span>backend/ &nbsp;compiler.py · driver.py · driver.c · include/hip,hsa</span><span class="what">Python contract + generic launcher + vendored headers</span></div>
+  <div class="drop">&nbsp;</div>
+  <div class="layer"><span>include/ + lib/ &nbsp;Dialect/TritonAMDGPU</span><span class="what">one dialect: buffer ops, scheduling hints, transposes</span></div>
+  <div class="drop">&nbsp;</div>
+  <div class="layer"><span>lib/TritonAMDGPUTransforms</span><span class="what">the pipeliner, pingpong, buffer-op passes</span></div>
+  <div class="drop">&nbsp;</div>
+  <div class="layer"><span>lib/TritonAMDGPUToLLVM &nbsp;(+ DotOpToLLVM)</span><span class="what">TargetInfo + lowering patterns, MFMA/WMMA emission</span></div>
+  <div class="drop">&nbsp;</div>
+  <div class="layer"><span>python/triton_amd.cc</span><span class="what">nanobind: one flat amd.passes.ttgpuir submodule</span></div>
+</div>
+<figcaption><code>third_party/amd</code>, simplified. One difference in taste: where NVIDIA sorts its Python-visible passes into four submodules, AMD registers everything into a single flat <code>amd.passes.ttgpuir</code>. Both work; the discovery machinery doesn't care.</figcaption>
+</div>
+
+<h2>Options: hardware facts derived, not declared</h2>
+<p><code>HIPOptions</code> tells you what MI-series silicon cares about: <code>waves_per_eu</code> (occupancy pressure hint passed to the register allocator), <code>matrix_instr_nonkdim</code> and <code>kpack</code> (manual control over MFMA instruction shape selection), and a different fp8 menu. Its <code>__post_init__</code> does two instructive things. First, it <em>derives</em> the warp size from the architecture string — <code>32 if gfx_major &gt;= 10 else 64</code> — rather than asking the user; CDNA compute GPUs use 64-lane wavefronts, RDNA uses 32, and this is a fact about the chip, not a preference. Second, it pins AMD's device libraries <code>ocml.bc</code> and <code>ockl.bc</code> into <code>extern_libs</code> — the exact counterpart of NVIDIA's libdevice. <code>hash()</code> is simply <code>f'{self.target}'</code>.</p>
+
+<h3>The "S" specialization: teaching the frontend about your addressing modes</h3>
+<p>The subtlest thing in <code>compiler.py</code> has nothing to do with passes. <code>HIPBackend</code> sets <code>supports_native_tensor_specialization = False</code> and overrides two frontend hooks:</p>
+
+<pre><code><span class="kw">class</span> <span class="fn">HIPBackend</span>(BaseBackend):
+    <span class="kw">@staticmethod</span>
+    <span class="kw">def</span> <span class="fn">parse_attr</span>(desc):
+        <span class="cm"># "D" -&gt; tt.divisibility=16 (shared behavior), and additionally:</span>
+        <span class="cm"># "S" -&gt; [["tt.pointer_range", 32]]</span>
+    <span class="kw">@staticmethod</span>
+    <span class="kw">def</span> <span class="fn">get_tensor_specialization</span>(arg, **kwargs):
+        <span class="cm"># appends "S" when knobs.amd.use_buffer_ops and the tensor fits in 2 GB</span>
+</code></pre>
+
+<p>Here is the chain. CDNA hardware has <em>buffer</em> load/store instructions that address memory as base-plus-32-bit-offset — cheaper than full 64-bit pointer arithmetic, but only valid if every access lands within 2&nbsp;GB of the base. The compiler cannot prove that from IR alone; it is a fact about the <em>runtime argument</em>. So the backend hooks the specialization system: at launch time, if a tensor fits in 2&nbsp;GB, the argument gets the <code>"S"</code> marker, which <code>parse_attr</code> translates into a <code>tt.pointer_range=32</code> attribute on the IR argument, which the <code>convert_to_buffer_ops</code> pass later reads as its license to use the fast instructions. (Specialization also means separate compiled variants per marker combination — that is the machinery's normal cost.)</p>
+
+<div class="callout amd">
+<span class="co-label">AMD note</span>
+<p>This is the cleanest example in the tree of a backend extending the <em>frontend's</em> behavior: argument specialization is a generic mechanism (<code>parse_attr</code>, <code>get_int_specialization</code>, <code>get_tensor_specialization</code> on <code>BaseBackend</code>), and any backend may add markers. If your hardware has an addressing mode, a cache hint, or an alignment fast path that depends on runtime argument properties, this is the mechanism — not a new pass — that gets that information into the IR.</p>
+</div>
+
+<h3>Feature predicates: gating by architecture, escapably</h3>
+<p>Near the top of <code>compiler.py</code> sits a family of small functions that answer "is this optimization sane on this chip?":</p>
+
+<pre><code><span class="kw">def</span> <span class="fn">is_pingpong_schedule_enabled</span>(arch, use_async_copy)  <span class="cm"># gfx942, or gfx950 with async copy</span>
+<span class="kw">def</span> <span class="fn">is_in_thread_transpose_enabled</span>(arch)               <span class="cm"># gfx942, gfx11xx, gfx12xx families</span>
+<span class="kw">def</span> <span class="fn">is_async_copy_enabled</span>(arch)                        <span class="cm"># gfx950, gfx1250</span>
+<span class="kw">def</span> <span class="fn">is_coexec_scheduler_enabled</span>(arch)                  <span class="cm"># gfx1250</span>
+</code></pre>
+
+<p>Each is overridable by a <code>knobs.amd.*</code> environment knob. Compare this with NVIDIA's approach: capability is a number, so NVIDIA writes <code>capability // 10 &gt;= 9</code> inline. AMD's architectures are a string zoo (gfx942, gfx950, gfx1103, gfx1250…), so the predicates centralize the zoo in one place — and the knob override means a developer can force an optimization on or off to bisect a bug without recompiling. Whichever shape your hardware's versioning takes, keep the gating in one named, overridable place.</p>
+
+<h2>The pipeline: same skeleton, different muscles</h2>
+
+<h3>make_ttir</h3>
+<p>Nearly identical to NVIDIA's — inline, canonicalize, combine, reorder broadcasts, CSE, DCE, unroll — with two differences: the tensor-descriptor rewrite is skipped when <code>amd.supports_tdm(arch)</code> (AMD's own descriptor engine exists on that chip), and AMD adds a <code>triton_licm</code> here. The TTIR stage really is the boring, shared one; that is the point of it.</p>
+
+<h3>make_ttgir: shared front, AMD middle</h3>
+<p>The stage opens like NVIDIA's: <code>convert_to_ttgpuir</code> with <code>f"hip:{arch}"</code> and the derived warp size, then <code>coalesce</code>, <code>f32_dot_tc(False)</code> (no tf32 emulation — MFMA units take fp32 directly), <code>remove_layout_conversions</code>, <code>optimize_thread_locality</code>, and <code>accelerate_matmul</code> — except this is <code>amd.passes.ttgpuir.add_accelerate_matmul(arch, matrix_instr_nonkdim, kpack)</code>, AMD's own version, because choosing an MFMA or WMMA instruction shape is nothing like choosing an MMA shape. Then the stage becomes distinctly AMD, in three movements:</p>
+<p><strong>Layout motion.</strong> <code>optimize_epilogue</code>, <code>hoist_layout_conversions</code>, <code>sink_layout_conversions</code>: where NVIDIA mostly relies on the shared <code>remove_layout_conversions</code> to erase conversions, AMD additionally <em>moves</em> them — hoisting conversions out of loops and sinking them toward stores, positioning the ones that cannot be erased where they are cheapest. On hardware where conversions cost LDS round-trips, placement is an optimization of its own.</p>
+<p><strong>AMD's own pipeliner.</strong> <code>amd.passes.ttgpuir.add_schedule_loops(num_stages)</code> then <code>add_pipeline(use_async_copy, use_block_pingpong)</code>. This is not the shared <code>SoftwarePipeliner</code> — it is a parallel implementation (<code>ScheduleLoops.cpp</code>, <code>Pipeline.cpp</code>, <code>LowerLoops.cpp</code> under <code>TritonAMDGPUTransforms</code>) built around what CDNA actually has. Pre-gfx950 chips have no <code>cp.async</code>-style hardware path from global memory to LDS; a pipeline stage there means "load to registers early, write to LDS later," which is a different scheduling problem than NVIDIA's async-copy-first design. When real async copy exists (gfx950+), the same pass takes it as a flag rather than a rewrite. Two follow-ups exist only on the async path: <code>coalesce_async_copy(arch)</code> and, in the next stage, <code>update_async_wait_count(arch)</code> — computing exactly how many outstanding async operations each wait must wait for.</p>
+<p><strong>Late, hardware-shaped rewrites.</strong> <code>in_thread_transpose</code> (on eligible archs) re-arranges how threads write transposed operands into LDS, turning strided writes into contiguous ones. <code>move_up_prologue_loads</code>, then <code>block_pingpong(num_stages)</code> if enabled — the famous one: with two warp groups resident, it interleaves their phases so one group's MFMA burst overlaps the other's memory burst, keeping both the matrix units and the memory pipes busy. Then the buffer-ops sub-pipeline, if the knob is on: <code>canonicalize_pointers</code> → <code>convert_to_buffer_ops(arch, ...)</code> → <code>optimize_buffer_op_ptr</code> — the payoff of the <code>"S"</code> specialization story above. Cleanup (<code>fold_true_cmpi</code>, <code>prepare_if_combining</code>, canonicalize, CSE, DCE) closes the stage, and it too records <code>tensordesc_meta</code>.</p>
+
+<h3>make_llir: the same obligations, HIP flavor</h3>
+<p>The MLIR half mirrors NVIDIA's: <code>allocate_shared_memory(arch)</code>, <code>allocate_global_scratch_memory</code>, the <em>same two</em> <code>instrumentation.patch("ttgpuir_to_llvmir", ...)</code> and <code>patch("llvmir_to_llvm", ...)</code> hook points at the same positions, <code>add_to_llvmir(arch, __HIP_FTZ)</code> applying the pattern library, and <code>di_scope</code>. The LLVM half is where AMD's ROCm heritage shows. After <code>attach_target_triple</code> and datalayout, the backend sets module-level control constants the device libraries read — <code>__oclc_finite_only_opt</code>, <code>__oclc_correctly_rounded_sqrt32</code>, <code>__oclc_unsafe_math_opt</code>, <code>__oclc_wavefrontsize64</code> — and then decorates the kernel function itself:</p>
+
+<pre><code><span class="cm">; calling convention + attributes stamped by make_llir</span>
+<span class="kw">define</span> amdgpu_kernel <span class="kw">void</span> @kernel(...) #0
+attributes #0 = {
+  <span class="st">"amdgpu-flat-work-group-size"</span>=<span class="st">"1,512"</span>   <span class="cm">; num_warps × warp_size</span>
+  <span class="st">"amdgpu-waves-per-eu"</span>=<span class="st">"2,2"</span>             <span class="cm">; occupancy hint from HIPOptions</span>
+  <span class="st">"uniform-work-group-size"</span>=<span class="st">"true"</span>
+  <span class="st">"denormal-fp-math-f32"</span>=...
+}
+</code></pre>
+
+<p>Finally <code>amd.set_all_fn_arg_inreg</code> marks kernel arguments for user-SGPR passing (arguments arrive in scalar registers instead of memory). The lesson generalizes: on an LLVM-based target, a surprising amount of your "backend" is function attributes, calling conventions, and module flags — configuration of LLVM's existing AMDGPU CodeGen rather than new code.</p>
+
+<h3>make_amdgcn and make_hsaco: the in-process toolchain</h3>
+<p><code>make_amdgcn</code> runs LLVM's AMDGPU backend via <code>llvm.translate_to_asm</code> and extracts the kernel name with the regex <code>define amdgpu_kernel void @(\w+)</code> — same trick, different spelling. Debug knobs let developers intercept at the machine-IR level (<code>translate_to_mir</code> / <code>translate_mir_to_asm</code>). Then <code>make_hsaco</code> assembles (<code>amd.assemble_amdgcn</code>) and links the result into a loadable ELF with <code>amd.link_hsaco</code> — powered by <strong>lldELF linked directly into the plugin</strong> (the CMake file pulls in <code>lldCommon lldELF</code>). No subprocess, no PATH lookup, no external toolchain version to hash: the assembler and linker ship inside the wheel. This is the strongest available argument for building your backend on LLVM if your target has an upstream LLVM backend — the entire binary toolchain becomes a library call.</p>
+
+<h2>Key optimizations, and what they teach</h2>
+<ul>
+<li><strong>Stream pipelining</strong> (<code>ScheduleLoops</code> + <code>Pipeline</code>): a pipeliner designed around your memory system's actual mechanism — register staging on older chips, async copy where it exists — rather than around another vendor's. If the shared pipeliner's assumptions fit your hardware, reuse it; AMD is the proof that replacing it is a legitimate, contained decision.</li>
+<li><strong>Block pingpong</strong> (<code>BlockPingpong.cpp</code>): occupancy-aware interleaving of two resident warp groups. The portable idea is <em>phase complementarity</em> — if your chip runs multiple thread groups per core, schedule them out of phase so compute and memory demands alternate.</li>
+<li><strong>Buffer ops</strong> (<code>CanonicalizePointers</code> → <code>ConvertToBufferOps</code> → <code>OptimizeBufferOpPtr</code>): a hardware addressing mode unlocked by runtime argument facts, delivered through frontend specialization. Note the pass ordering: canonicalize pointer arithmetic <em>first</em>, so the conversion pass sees recognizable base+offset shapes.</li>
+<li><strong>MFMA/WMMA selection</strong> (<code>MfmaGroup.cpp</code>, <code>WmmaGroup.cpp</code>): instruction selection as data — tables mapping (dtype, shape, arch) to intrinsics, consulted by <code>AccelerateAMDMatmul</code> and honoring the user's <code>matrix_instr_nonkdim</code>/<code>kpack</code> overrides. Matrix units multiply variants fast; a table you extend beats a conditional you grow.</li>
+<li><strong>TDM</strong> (<code>TDMUtility</code>, <code>TDMStoresPipeline</code>, <code>create_tdm_descriptor</code> in the driver): AMD's answer to TMA, following the same four-part recipe from Chapter 6 — descriptor op, lowering, host-side fill, launcher metadata. Two vendors independently converging on that recipe is good evidence it is the right decomposition.</li>
+</ul>
+
+<h2>Reading the two backends side by side</h2>
+
+<div class="compare">
+<div class="col nv"><h4>NVIDIA</h4>
+<ul>
+<li>Pipelining: shared upstream trio (<code>assign_latencies</code> / <code>schedule_loops</code> / <code>pipeline</code>)</li>
+<li>Warp specialization: central; two implementations (hopper/ autoWS, upstream for Blackwell)</li>
+<li>Binary: PTX text → <code>ptxas</code> subprocess; toolchain version in <code>hash()</code></li>
+<li>Gating: numeric capability compares (<code>capability//10 &gt;= 9</code>)</li>
+<li>Specialization: native tensor specialization on; standard <code>"D"</code> divisibility</li>
+<li>Pass registration: four submodules (<code>ttnvgpuir</code>, <code>ttgpuir</code>, <code>nvws</code>, <code>hopper</code>)</li>
+</ul>
+</div>
+<div class="col amd"><h4>AMD</h4>
+<ul>
+<li>Pipelining: own stream pipeliner tuned to LDS staging; async copy as a flag</li>
+<li>Warp scheduling: block pingpong interleaving instead of specialization-first</li>
+<li>Binary: AMDGCN → in-process lldELF; no external toolchain</li>
+<li>Gating: named per-arch predicates, each overridable by a knob</li>
+<li>Specialization: native off; custom <code>"S"</code> marker → <code>tt.pointer_range=32</code> → buffer ops</li>
+<li>Pass registration: one flat <code>amd.passes.ttgpuir</code></li>
+</ul>
+</div>
+</div>
+
+<p>Now the answer to this chapter's framing question. <strong>Structure</strong> — the things both backends do identically, which you should treat as fixed: the stage skeleton and metadata flow, a boring normalization TTIR stage, <code>convert_to_ttgpuir</code> followed by coalescing and layout cleanup, an accelerate-matmul moment, the two instrumentation hooks in <code>make_llir</code>, name extraction and metadata harvesting at the end. <strong>Choice</strong> — the things they do differently, where your hardware gets a vote: the pipelining strategy, how layout conversions are handled beyond removal, the specialization markers, the gating style, and the entire binary toolchain. Chapter 8 catalogs the shared machinery behind the "structure" column so you know exactly what you can take off the shelf.</p>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li>AMD keeps Triton's stage skeleton and shared pass front but swaps in its own pipeliner, layout motion, matmul acceleration, and toolchain — proving those are per-vendor choices, not framework requirements.</li>
+<li>The <code>"S"</code> specialization chain (runtime 2 GB check → <code>tt.pointer_range</code> attribute → buffer-op conversion) is the model for exploiting argument-dependent hardware features.</li>
+<li>Per-arch feature predicates with knob overrides keep a messy architecture zoo manageable and bisectable.</li>
+<li>If your target has an upstream LLVM backend, AMD shows the full prize: attributes instead of codegen, and an assembler/linker that are just library calls.</li>
+</ul>
+</div>
+<nav class="pagenav"><a class="prev" href="06-nvidia-backend.html"><span class="dir">Previous</span><span class="title">06. Inside the NVIDIA Backend</span></a><a class="next" href="08-shared-infrastructure.html"><span class="dir">Next</span><span class="title">08. Shared Infrastructure You Should Reuse</span></a></nav></main><aside class="toc"><p class="toc-label">On this page</p></aside></div></div><script src="../js/course.js"></script></body></html>

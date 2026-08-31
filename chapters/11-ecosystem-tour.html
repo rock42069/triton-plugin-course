@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11. A Tour of Real Third-Party Backends · Writing a Third-Party Triton Backend</title>
+<meta name="description" content="A course on building third-party Triton compiler backend plugins.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Source+Serif+4:ital,opsz,wght@0,8..60,400..700;1,8..60,400..700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../css/course.css">
+</head>
+<body>
+<button class="menu-btn" aria-label="Toggle chapter list">☰ Chapters</button>
+<div class="shell">
+<nav class="sidebar" aria-label="Chapters"><a class="brand" href="../index.html"><span class="trident">Ψ</span> Writing a Third-Party<br>Triton Backend<small>A course on the Triton plugin system</small></a><div class="nav-part"><p class="nav-part-label">Part I — Fundamentals</p><ol><li><a href="../chapters/01-why-triton.html"><span class="chno">01</span>What Triton Is, and Why Backends Exist</a></li><li><a href="../chapters/02-compilation-journey.html"><span class="chno">02</span>The Compilation Journey</a></li><li><a href="../chapters/03-mlir-crash-course.html"><span class="chno">03</span>Just Enough MLIR</a></li><li><a href="../chapters/04-tritongpu-dialect.html"><span class="chno">04</span>The TritonGPU Dialect and Layouts</a></li><li><a href="../chapters/05-backend-contract.html"><span class="chno">05</span>The Backend Contract</a></li></ol></div><div class="nav-part"><p class="nav-part-label">Part II — Things to Keep in Mind</p><ol><li><a href="../chapters/06-nvidia-backend.html"><span class="chno">06</span>Inside the NVIDIA Backend</a></li><li><a href="../chapters/07-amd-backend.html"><span class="chno">07</span>Inside the AMD Backend</a></li><li><a href="../chapters/08-shared-infrastructure.html"><span class="chno">08</span>Shared Infrastructure You Should Reuse</a></li><li><a href="../chapters/09-runtime-driver.html"><span class="chno">09</span>The Runtime Side: Drivers and Launchers</a></li><li><a href="../chapters/10-upstream-churn.html"><span class="chno">10</span>Living with Upstream</a></li></ol></div><div class="nav-part"><p class="nav-part-label">Part III — Writing Your Plugin</p><ol><li><a class="current" href="../chapters/11-ecosystem-tour.html"><span class="chno">11</span>A Tour of Real Third-Party Backends</a></li><li><a href="../chapters/12-scaffold.html"><span class="chno">12</span>Scaffolding Your Plugin, Step by Step</a></li><li><a href="../chapters/13-optimization-playbook.html"><span class="chno">13</span>The Optimization Playbook</a></li><li><a href="../chapters/14-best-practices.html"><span class="chno">14</span>Best Practices, Testing, and Shipping</a></li></ol></div></nav><div class="main"><main class="content"><p class="ch-eyebrow">Part III — Writing Your Plugin · Chapter 11</p>
+<h1>A Tour of Real Third-Party Backends</h1>
+<p class="ch-lede">Before you design your backend, look at the dozen-plus teams who designed one before you. Every project in this chapter answered the same two questions — how do I integrate with the Triton repo, and where do I leave the shared pipeline? — and their answers, including the failures, are the best design guide that exists.</p>
+
+<div class="rail">
+  <span class="stage">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage lit">TTIR</span><span class="arrow">→</span>
+  <span class="stage lit">TTGIR</span><span class="arrow">→</span>
+  <span class="stage">LLIR</span><span class="arrow">→</span>
+  <span class="stage">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>Two independent decisions define every backend: the <strong>structural</strong> one (pip-wheel plugin, pinned-submodule plugin, or disciplined fork) and the <strong>architectural</strong> one (where your lowering exits the shared pipeline).</li>
+<li>Three architectural archetypes cover the whole ecosystem: reuse TritonGPU (Intel), exit to Linalg/MemRef (triton-shared, Ascend, Hexagon), or build your own dialect on the MLIR vector stack (triton-cpu).</li>
+<li>The archetype is dictated less by taste than by your hardware: SIMT machines want TritonGPU; NPUs, DSPs, and CPUs want structured ops.</li>
+</ul>
+</div>
+
+<h2>The structural decision: how you ship</h2>
+<p>Chapter 5 covered the mechanisms; here is how real projects combine them. Three patterns exist, in increasing order of coupling:</p>
+
+<table>
+<thead><tr><th>Pattern</th><th>Mechanism</th><th>Who uses it</th><th>Trade</th></tr></thead>
+<tbody>
+<tr><td>Pip-wheel plugin</td><td><code>triton.backends</code> entry points; wheel installs alongside the Triton wheel</td><td>The newest path — triton-ext extensions, the in-progress Apple GPU backend</td><td>Least coupled, best user experience (<code>pip install</code>); native code must ABI-match one pinned Triton release</td></tr>
+<tr><td>Source plugin, pinned</td><td><code>TRITON_PLUGIN_DIRS</code> + <code>backend/name.conf</code>; Triton as a git submodule pinned by <code>triton-hash.txt</code></td><td>triton-shared, Cambricon triton-linalg</td><td>Own repo, own release cadence; users build from source; periodic pin bumps</td></tr>
+<tr><td>Full-tree fork, <code>third_party/</code> discipline</td><td>Clone the whole repo, keep all your code in <code>third_party/&lt;name&gt;/</code></td><td>Intel XPU, triton-cpu, FlagTree</td><td>Can patch anything, including core; pays the continuous-merge tax of Chapter 10</td></tr>
+</tbody>
+</table>
+
+<p>Intel's history is instructive: they <em>started</em> as a <code>TRITON_PLUGIN_DIRS</code> plugin and moved to the fork when they needed to touch core — but kept the backend itself inside <code>third_party/intel/</code>, exactly as if it were still a plugin. Write your backend so it can move between these patterns, because sooner or later it will.</p>
+
+<h2>The architectural decision: three exit ramps</h2>
+<p>The deeper choice is where your code diverges from the shared lowering. Picture the pipeline as a highway with three exits:</p>
+
+<div class="figure">
+<div class="stack">
+  <div class="layer"><span>TTIR &nbsp;·&nbsp; Triton dialect</span><span class="what">everyone shares this</span></div>
+  <div class="drop">▼ &nbsp;exit 2: recover structure → Linalg/MemRef &nbsp;(triton-shared, Ascend, Hexagon, Cambricon)</div>
+  <div class="drop">▼ &nbsp;exit 3: own dialect + MLIR vector stack &nbsp;(triton-cpu)</div>
+  <div class="layer hot"><span>TTGIR &nbsp;·&nbsp; TritonGPU dialect</span><span class="what">stay on the highway: layouts, pipeliner, coalescing for free</span></div>
+  <div class="drop">▼ &nbsp;exit 1: vendor dialects below TTGIR &nbsp;(NVIDIA, AMD, Intel XPU)</div>
+  <div class="layer"><span>LLVM IR → vendor toolchain</span><span class="what">every route lands here eventually</span></div>
+</div>
+<figcaption>Three exit ramps from the shared pipeline. Exit 1 keeps the TritonGPU middle-end and adds vendor dialects beneath it. Exits 2 and 3 leave before layout assignment and rebuild the world in Linalg or vector ops.</figcaption>
+</div>
+
+<h3>Archetype 1 — Reuse TritonGPU: Intel XPU</h3>
+<p>The <a href="https://github.com/intel/intel-xpu-backend-for-triton">intel-xpu-backend-for-triton</a> is the fullest demonstration that the TritonGPU route works for non-NVIDIA, non-AMD silicon. Intel's GPUs are SIMT machines, so the backend keeps the whole shared middle-end — coalescing, layout-conversion removal, pipelining, prefetching — and adds its own dialects below it: <strong>TritonIntelGPU</strong> (layout and optimization ops), <strong>TritonGEN</strong> (GenX intrinsics), and <strong>XeGPU</strong>. Codegen exits through LLVM to <strong>SPIR-V</strong>, consumed by the Intel Graphics Compiler, and kernels launch through the <strong>SYCL runtime</strong> — a choice they documented explicitly as motivated by PyTorch interop rather than raw preference.</p>
+<p>Their most interesting design move: <em>two</em> compilation strategies in one backend. The default path is SIMT, straight through TritonGPU like NVIDIA and AMD. But for dense operations that map onto Intel's DPAS matrix units and 2D block I/O (tensor descriptors), a <strong>SIMD path via XeGPU</strong> takes over, working at warp granularity. The lesson generalizes: reusing TritonGPU does not forbid carving out a specialized route for the ops your hardware is best at.</p>
+
+<h3>Archetype 2 — The Linalg/MemRef middle layer: triton-shared and its descendants</h3>
+<p>If your hardware has no warps — an NPU with a systolic array and DMA engines, a DSP, a CPU — the TritonGPU dialect's vocabulary of layouts and shared memory answers questions you never asked. <a href="https://github.com/microsoft/triton-shared">microsoft/triton-shared</a> pioneered the alternative: convert TTIR to MLIR's standard <strong>Linalg-on-tensors + MemRef</strong> dialects, the lingua franca of structured compilers, and let your existing MLIR pipeline take it from there.</p>
+<p>The hard problem this archetype must solve — the one that <em>is</em> the archetype, really — is <strong>recovering structure from pointer soup</strong>. Triton kernels compute addresses as tensors of raw pointers (<code>base + pid * BLOCK + arange(...)</code>); Linalg wants strided memrefs. triton-shared attacks this with three analyses: <strong>Pointer Analysis</strong> (reconstruct strided access patterns from pointer arithmetic, emitting <code>memref.reinterpret_cast</code> and structured <code>tts</code> ops), <strong>Use Analysis</strong> (classify values as meta-use — address computation only, deletable after conversion — versus mixed-use), and <strong>Mask Analysis</strong> (turn masked loads/stores into subviews). Its own evolution carries a lesson too: the original monolithic <code>TritonToLinalg</code> pass was redesigned into composable stages (<code>triton-to-structured</code>, then <code>structured-to-memref</code>) — prefer small passes from day one. The repo also ships a minimal <code>CPUDriver</code> reference backend and <strong>triton-san</strong>, an ASan/TSan tool built on the same middle layer — proof that a good middle layer pays for itself beyond codegen. The project's near-death (Microsoft stopped maintaining it; Meta's MTIA team took it over) is the sustainability lesson of Chapter 10 in miniature.</p>
+<p>The archetype has a family tree:</p>
+<ul>
+<li><strong>Cambricon triton-linalg</strong> — same submodule-pin structure, but prefers <em>named</em> Linalg ops over <code>linalg.generic</code> (easier to pattern-match on an NPU), adding LinalgExt and aux dialects plus its own trio of analyses. The public repo is a snapshot; the MLU codegen behind it is closed — a common vendor pattern: open the conversion layer, keep the silicon secrets.</li>
+<li><strong>Huawei triton-ascend</strong> — Triton IR through a Linalg-based <em>triton-adapter</em>, then into the closed <code>bishengir-compile</code> toolchain to NPU binary. Ships as pip wheels against the CANN toolkit and claims roughly 85% coverage of the Triton Python API. Same shape: open front half, closed back half.</li>
+<li><strong>Qualcomm hexagon-mlir</strong> — open-sourced in February 2026; takes Triton kernels down a Linalg-style MLIR path with tiling for TCM, HVX vectorization, multithreading, and double buffering, reporting around 80% of hand-written kernel performance on Hexagon NPUs.</li>
+</ul>
+
+<h3>Archetype 3 — Own dialect on the vector stack: triton-cpu</h3>
+<p><a href="https://github.com/triton-lang/triton-cpu">triton-lang/triton-cpu</a> (a joint Meta + Intel effort) shows the third route: skip both TritonGPU <em>and</em> Linalg, and define a <strong>TritonCPU dialect</strong> lowered via MLIR's <code>vector</code> dialect — the natural target when your hardware's parallelism is SIMD lanes plus threads rather than warps or systolic arrays. Conversion runs TritonToTritonCPU, then vectorization, then TritonCPUToLLVM; multithreading comes from an <strong>OpenMP launcher</strong> (generated C source compiled at runtime — the codegen-launcher style from Chapter 9); and an optional <strong>ukernel path</strong> hands GEMM inner loops to libxsmm microkernels rather than asking the vectorizer to rediscover them. The RISC-V community reuses it directly. Its warning label: the project lives as three diverging forks (triton-lang, libxsmm, meta-pytorch), and Kernelize.ai is now rebuilding a CPU backend on the newer triton-ext plugin infrastructure instead — even a good architecture fragments without a single anchor.</p>
+
+<h2>Honorable mentions</h2>
+<ul>
+<li><strong>Meta MTIA</strong> — not public, but documented in <a href="https://arxiv.org/abs/2608.00325">arXiv:2608.00325</a>: the first production-scale Triton deployment on a custom accelerator. Notable choices: <em>minimal</em> language extensions for MTIA's architectural features (resisting the temptation to fork the language), and deep TorchInductor integration — Inductor-generated Triton kernels cover roughly half the layers across ~60 model types, matching expert-tuned C++.</li>
+<li><strong>FlagTree</strong> — one repository, roughly fifteen vendor backends (Iluvatar, Moore Threads, MetaX, Enflame, and more), each in its <code>third_party/&lt;name&gt;</code> slot, selected at build time by <code>FLAGTREE_BACKEND</code>, with per-vendor CI runners. Existence proof that the <code>third_party</code> slot pattern scales, and that pooled maintenance is a viable answer to the Chapter 10 tax.</li>
+<li><strong>Apple GPU</strong> — an unmerged backend circulating in triton-ext: the first attempt to ship an entire backend down the new runtime-plugin path rather than a fork.</li>
+<li><strong>ByteDance Triton-distributed</strong> — extends Triton with communication/distributed-kernel primitives. Included here as a boundary marker: it is a <em>language</em> extension, not a hardware backend, and the plugin mechanisms of Chapter 5 serve that use case too.</li>
+</ul>
+
+<h2>A decision framework</h2>
+<p>Match your hardware's properties to an archetype, then pick the loosest structural pattern your engineering plan allows:</p>
+
+<table>
+<thead><tr><th>If your hardware…</th><th>Archetype</th><th>Structural pattern</th><th>Follow</th></tr></thead>
+<tbody>
+<tr><td>Is SIMT — warps, shared memory, a thread scheduler</td><td>Reuse TritonGPU (exit 1)</td><td>Start as a source plugin; expect fork pressure if you need core patches</td><td>Intel XPU</td></tr>
+<tr><td>Has matrix/tensor units plus SIMT</td><td>TritonGPU, with a specialized carve-out path for dense ops</td><td>Same as above</td><td>Intel's XeGPU SIMD path; NVIDIA/AMD in Ch. 6–7</td></tr>
+<tr><td>Is an NPU/DSP — DMA engines, scratchpads, no warps</td><td>Linalg/MemRef middle layer (exit 2)</td><td>Source plugin with pinned submodule; open the adapter even if codegen stays closed</td><td>triton-shared, Ascend, Hexagon</td></tr>
+<tr><td>Is a CPU or SIMD-first machine</td><td>Own dialect on the vector stack (exit 3)</td><td>Fork with <code>third_party/</code> discipline, or build on triton-ext</td><td>triton-cpu</td></tr>
+<tr><td>Feeds a closed vendor toolchain</td><td>Exit 2, handing off at Linalg or your adapter IR</td><td>Ship wheels against a pinned Triton</td><td>Ascend, Cambricon</td></tr>
+</tbody>
+</table>
+
+<p>And the meta-lessons, which hold regardless of the row you land in:</p>
+<ul>
+<li><strong>Mirror upstream's layout exactly</strong> — <code>backend/compiler.py</code>, <code>backend/driver.py</code>, <code>include/</code> + <code>lib/</code> per dialect, one pybind translation unit. Everyone who did this moved between structural patterns cheaply; it is also the shape upstreaming requires.</li>
+<li><strong>Secure an anchor consumer or pool the maintenance.</strong> triton-shared survived only by hand-off to a team that needed it; triton-cpu fragmented into three forks; FlagTree amortizes across fifteen vendors. Decide who funds year two before you write year one.</li>
+<li><strong>Ship a <code>&lt;name&gt;-opt</code> tool and lit tests from day one.</strong> triton-shared-opt, triton-linalg-opt — every serious project has one, because it decouples pass development and testing from the Python runtime (Chapter 14 shows how).</li>
+</ul>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li>Two decisions, made independently: structural (pip-wheel / pinned source plugin / disciplined fork) and architectural (which exit ramp from the shared pipeline).</li>
+<li>Exit 1 (TritonGPU) buys the shared optimizer and fits SIMT hardware — Intel proves it works beyond NVIDIA/AMD, including a SIMD carve-out for matrix units.</li>
+<li>Exit 2 (Linalg/MemRef) fits NPUs, DSPs, and closed toolchains; its defining problem is pointer-to-structured-access recovery, and triton-shared's three analyses are the reference solution.</li>
+<li>Exit 3 (own dialect + vector stack) fits CPUs; triton-cpu is both the blueprint and the fragmentation warning.</li>
+<li>Whatever you choose: mirror the upstream layout, know your anchor consumer, and build your <code>&lt;name&gt;-opt</code> before your first optimization.</li>
+</ul>
+</div>
+<nav class="pagenav"><a class="prev" href="10-upstream-churn.html"><span class="dir">Previous</span><span class="title">10. Living with Upstream</span></a><a class="next" href="12-scaffold.html"><span class="dir">Next</span><span class="title">12. Scaffolding Your Plugin, Step by Step</span></a></nav></main><aside class="toc"><p class="toc-label">On this page</p></aside></div></div><script src="../js/course.js"></script></body></html>

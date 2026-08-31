@@ -1,0 +1,60 @@
+<div class="hero">
+<p class="ch-eyebrow">A self-paced course · 14 chapters</p>
+<h1>Writing a Third-Party Triton Backend</h1>
+<p class="ch-lede">Triton lets you write GPU kernels in Python and compiles them to fast machine code. This course teaches you how that compiler works from the inside — and then how to plug your own hardware into it, borrowing the best ideas from the NVIDIA and AMD backends and from the third-party backends that came before you.</p>
+</div>
+
+<div class="figure hero-rail">
+<div class="stack">
+  <div class="layer"><span>@triton.jit &nbsp;Python function</span><span class="what">what the kernel author writes</span></div>
+  <div class="drop">▼ &nbsp;frontend (shared by every backend)</div>
+  <div class="layer"><span>TTIR &nbsp;·&nbsp; Triton dialect</span><span class="what">hardware-neutral tensor ops</span></div>
+  <div class="drop">▼ &nbsp;layout assignment + optimization</div>
+  <div class="layer hot"><span>TTGIR &nbsp;·&nbsp; TritonGPU dialect</span><span class="what">where a backend does its real work</span></div>
+  <div class="drop">▼ &nbsp;conversion to LLVM</div>
+  <div class="layer"><span>LLIR &nbsp;·&nbsp; LLVM IR</span><span class="what">plus target intrinsics</span></div>
+  <div class="drop">▼ &nbsp;vendor toolchain</div>
+  <div class="layer"><span>PTX / cubin &nbsp;·&nbsp; AMDGCN / hsaco &nbsp;·&nbsp; <em>your binary</em></span><span class="what">what the driver launches</span></div>
+</div>
+<figcaption>The lowering pipeline. Every chapter header shows where in this stack you are. A third-party backend is, at its core, a new path from TTIR down to your hardware's binary format.</figcaption>
+</div>
+
+<div class="part-block">
+<h2>Part I — Fundamentals</h2>
+<p class="part-desc">Before you write a backend, you need an accurate mental model of what Triton is, how a kernel travels from Python to binary, and the small set of MLIR ideas the whole compiler is built from. This part builds that model bottom-up, ending with the exact Python contract every backend must satisfy.</p>
+<div class="ch-cards">
+<a class="ch-card" href="chapters/01-why-triton.html"><span class="chno">Chapter 01</span><span class="t">What Triton Is, and Why Backends Exist</span><span class="d">The block-level programming model, and why the compiler is split into a shared frontend and pluggable backends.</span></a>
+<a class="ch-card" href="chapters/02-compilation-journey.html"><span class="chno">Chapter 02</span><span class="t">The Compilation Journey</span><span class="d">Follow one kernel from <code>@triton.jit</code> through TTIR, TTGIR, and LLVM IR to a launched binary, with real IR at every stop.</span></a>
+<a class="ch-card" href="chapters/03-mlir-crash-course.html"><span class="chno">Chapter 03</span><span class="t">Just Enough MLIR</span><span class="d">Dialects, ops, types, attributes, passes, and conversion patterns — the five ideas you need, and nothing you don't.</span></a>
+<a class="ch-card" href="chapters/04-tritongpu-dialect.html"><span class="chno">Chapter 04</span><span class="t">The TritonGPU Dialect and Layouts</span><span class="d">How Triton describes which thread holds which element — blocked, shared, and MMA layouts, and the linear-layout machinery underneath.</span></a>
+<a class="ch-card" href="chapters/05-backend-contract.html"><span class="chno">Chapter 05</span><span class="t">The Backend Contract</span><span class="d">BaseBackend, DriverBase, backend discovery, and TRITON_PLUGIN_DIRS — the precise API surface your plugin implements.</span></a>
+</div>
+</div>
+
+<div class="part-block">
+<h2>Part II — Things to Keep in Mind</h2>
+<p class="part-desc">The two in-tree backends are the best documentation Triton has. This part reads them closely — what each pass buys, which parts are reusable, and which are vendor-specific — then covers the runtime half of the job and the realities of tracking a fast-moving upstream.</p>
+<div class="ch-cards">
+<a class="ch-card" href="chapters/06-nvidia-backend.html"><span class="chno">Chapter 06</span><span class="t">Inside the NVIDIA Backend</span><span class="d">The full pass pipeline, and the ideas worth stealing: MMA layouts, TMA, async pipelining, and warp specialization.</span></a>
+<a class="ch-card" href="chapters/07-amd-backend.html"><span class="chno">Chapter 07</span><span class="t">Inside the AMD Backend</span><span class="d">Stream pipelining, pingpong scheduling, buffer ops — and what it teaches about adapting shared passes to different hardware.</span></a>
+<a class="ch-card" href="chapters/08-shared-infrastructure.html"><span class="chno">Chapter 08</span><span class="t">Shared Infrastructure You Should Reuse</span><span class="d">The passes and conversion libraries upstream maintains for you — and the cost of forking instead of reusing.</span></a>
+<a class="ch-card" href="chapters/09-runtime-driver.html"><span class="chno">Chapter 09</span><span class="t">The Runtime Side: Drivers and Launchers</span><span class="d">Kernel launch, generated launcher stubs, memory utilities, caching, and autotuning hooks your driver must provide.</span></a>
+<a class="ch-card" href="chapters/10-upstream-churn.html"><span class="chno">Chapter 10</span><span class="t">Living with Upstream</span><span class="d">API churn, LLVM pinning, CI against main, and the strategies real plugins use to survive Triton's release cadence.</span></a>
+</div>
+</div>
+
+<div class="part-block">
+<h2>Part III — Writing Your Plugin</h2>
+<p class="part-desc">The build. First a tour of real third-party backends and the design decisions that worked, then a step-by-step scaffold of your own plugin, an optimization playbook distilled from the NVIDIA and AMD pipelines, and the practices that keep a backend shippable.</p>
+<div class="ch-cards">
+<a class="ch-card" href="chapters/11-ecosystem-tour.html"><span class="chno">Chapter 11</span><span class="t">A Tour of Real Third-Party Backends</span><span class="d">triton-shared, Intel XPU, triton-cpu, Ascend and friends — three lowering strategies and when to choose each.</span></a>
+<a class="ch-card" href="chapters/12-scaffold.html"><span class="chno">Chapter 12</span><span class="t">Scaffolding Your Plugin, Step by Step</span><span class="d">From empty directory to a kernel running on your target: CMake, compiler.py, driver.py, dialects, and passes.</span></a>
+<a class="ch-card" href="chapters/13-optimization-playbook.html"><span class="chno">Chapter 13</span><span class="t">The Optimization Playbook</span><span class="d">A catalog of the optimizations that matter — pipelining, matrix-core mapping, coalescing, layout tuning — and how to port each to new hardware.</span></a>
+<a class="ch-card" href="chapters/14-best-practices.html"><span class="chno">Chapter 14</span><span class="t">Best Practices, Testing, and Shipping</span><span class="d">Lit tests, end-to-end suites, versioning, documentation, and a final checklist before you announce your backend.</span></a>
+</div>
+</div>
+
+<div class="part-block">
+<h2>How to read this course</h2>
+<p>The course is linear: each chapter assumes the ones before it. If you already know MLIR, you can skim Chapter 3; if you only care about one vendor, still read both Chapter 6 and Chapter 7 — the contrast between them is where most of the design lessons live. Code excerpts are taken from the <a href="https://github.com/triton-lang/triton">triton-lang/triton</a> repository; paths like <code>third_party/nvidia/backend/compiler.py</code> are relative to its root. Triton moves quickly, so treat exact pass names as a snapshot and the concepts as durable.</p>
+</div>

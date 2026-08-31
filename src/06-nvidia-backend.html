@@ -1,0 +1,136 @@
+<p class="ch-eyebrow">Part II — Things to Keep in Mind · Chapter 06</p>
+<h1>Inside the NVIDIA Backend</h1>
+<p class="ch-lede">The NVIDIA backend is the most complete answer anyone has written to the question "how do you map Triton onto real silicon." This chapter reads it top to bottom — the directory layout, the options class, the four compilation stages — and then extracts the ideas worth carrying to your own hardware.</p>
+
+<div class="rail">
+  <span class="stage">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage">TTIR</span><span class="arrow">→</span>
+  <span class="stage lit">TTGIR</span><span class="arrow">→</span>
+  <span class="stage lit">LLIR</span><span class="arrow">→</span>
+  <span class="stage lit">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>The backend's Python half (<code>compiler.py</code>, <code>driver.py</code>) is small; the substance is a C++ library of MLIR dialects and passes exposed to Python as <code>nvidia.passes.*</code>.</li>
+<li>The TTGIR stage is where generations diverge: the same kernel takes different pass sequences on pre-Ampere, Ampere/Hopper, and Blackwell — a pattern you will reuse if your hardware has generations.</li>
+<li>Every headline NVIDIA feature — TMA, tensor cores, tensor memory, warp specialization — follows the same recipe: a dialect op, a lowering pass, and (sometimes) driver support. Learn the recipe, not the features.</li>
+</ul>
+</div>
+
+<h2>The shape of the plugin</h2>
+<p>Everything NVIDIA-specific lives in <code>third_party/nvidia</code>, loaded through the same discovery mechanism your plugin will use. The layout is the template you should copy:</p>
+
+<div class="figure">
+<div class="stack">
+  <div class="layer"><span>backend/ &nbsp;compiler.py · driver.py · driver.c · lib/libdevice.10.bc</span><span class="what">the Python contract + launcher</span></div>
+  <div class="drop">&nbsp;</div>
+  <div class="layer"><span>include/ + lib/ &nbsp;Dialect/NVGPU · Dialect/NVWS</span><span class="what">NVIDIA-only MLIR dialects</span></div>
+  <div class="drop">&nbsp;</div>
+  <div class="layer"><span>include/ + lib/ &nbsp;TritonNVIDIAGPUToLLVM · NVGPUToLLVM</span><span class="what">lowering pattern libraries</span></div>
+  <div class="drop">&nbsp;</div>
+  <div class="layer"><span>hopper/ &nbsp;Transforms/WarpSpecialization</span><span class="what">Meta's automatic warp-spec for Hopper</span></div>
+  <div class="drop">&nbsp;</div>
+  <div class="layer"><span>triton_nvidia.cc</span><span class="what">nanobind module: registers passes into Python</span></div>
+</div>
+<figcaption><code>third_party/nvidia</code>, simplified. One curiosity: the <code>TritonNvidiaGPU</code> (<code>ttng</code>) dialect itself lives in core <code>include/triton/Dialect</code>, not here — only NVGPU and NVWS are plugin-local. A plugin gets to choose where its dialects live.</figcaption>
+</div>
+
+<p><code>triton_nvidia.cc</code> defines <code>init_triton_nvidia(py::module_ &amp;m)</code>, which builds the Python submodules the compiler drives: <code>nvidia.passes.ttnvgpuir</code> (the bulk of the NVIDIA passes), <code>nvidia.passes.ttgpuir</code> (NVIDIA's shared-memory allocation and LLVM conversion), <code>nvidia.passes.nvws</code>, and <code>nvidia.passes.hopper</code>, plus <code>nvidia.load_dialects</code>. When <code>compiler.py</code> writes <code>nvidia.passes.ttnvgpuir.add_tma_lowering(pm)</code>, this file is where that name came from.</p>
+
+<h2>Options: encode your hardware's rules, then enforce them</h2>
+<p><code>CUDAOptions</code> is a frozen dataclass — immutable so it can be hashed into the cache key. Beyond the familiar <code>num_warps=4, num_ctas=1, num_stages=3</code>, it carries genuinely NVIDIA decisions: <code>ptx_version</code>, <code>maxnreg</code>, <code>launch_cooperative_grid</code>, <code>launch_pdl</code>, <code>clc</code>, a tuple of <code>supported_fp8_dtypes</code>, and <code>default_dot_input_precision="tf32"</code>. Its <code>__post_init__</code> injects <code>libdevice</code> (the CUDA math bitcode library) into <code>extern_libs</code> so every kernel can link <code>exp</code>, <code>erf</code>, and friends.</p>
+<p><code>parse_options</code> is where hardware legality lives, keyed on compute capability:</p>
+<ul>
+<li><code>clc</code> (cluster launch control) requires SM100+ — Blackwell only.</li>
+<li><code>num_ctas &gt; 1</code> (CTA clusters) requires SM90+ — Hopper introduced clusters.</li>
+<li><code>fp8e4nv</code> becomes a supported dtype at capability 89; <code>fp8e4b15</code> is marked deprecated at 90.</li>
+</ul>
+<p>The lesson: your options class is the contract between the user's request and your silicon's reality. Reject impossible combinations here, with a clear error, rather than letting them fail as mysterious codegen bugs three stages later. Finally, <code>hash()</code> returns <code>f'{ptxas_version}-{arch}'</code> — if the user upgrades their toolchain, every cached binary is invalidated, exactly as it should be.</p>
+
+<h2>Stage 1: make_ttir — shared normalization</h2>
+<p>The first stage barely deserves the name "NVIDIA": inline everything, canonicalize, run Triton's <code>combine</code> and <code>reorder_broadcast</code> cleanups, CSE, dead-code elimination, loop unrolling. The only capability-aware line is telling: on pre-Hopper (<code>capability//10 &lt; 9</code>) it runs <code>rewrite_tensor_descriptor_to_pointer</code>, which decomposes tensor-descriptor loads back into plain pointer arithmetic — because the hardware feature they exist for (TMA) isn't there. This is the general pattern for graceful degradation: rewrite the fancy op into the plain one <em>early</em>, so the rest of the pipeline never needs to know.</p>
+
+<h2>Stage 2: make_ttgir — where the money is</h2>
+<p>This stage turns hardware-neutral TTIR into layout-annotated TTGIR and runs essentially all of the interesting optimization. Read it as four phases, not forty passes.</p>
+
+<h3>Phase A: enter the GPU world</h3>
+<p><code>passes.ttir.add_convert_to_ttgpuir(pm, f"cuda:{capability}", num_warps, 32, num_ctas)</code> converts every op into the <code>ttg</code> dialect and stamps a default blocked layout on every tensor. The target string, warp count, and warp size (32) become module attributes that every later pass consults.</p>
+
+<h3>Phase B: get the layouts right</h3>
+<p>A run of mostly-shared passes decides the layouts that everything downstream depends on: <code>coalesce</code> (pick layouts so loads and stores hit contiguous addresses), <code>f32_dot_tc</code> (emulate fp32 dots on tensor cores via the tf32 trick, on Ampere+), <code>plan_cta</code> (NVIDIA-only: distribute work across a CTA cluster), <code>remove_layout_conversions</code>, <code>optimize_thread_locality</code>, and the pivotal <code>accelerate_matmul</code> — the pass that rewrites <code>tt.dot</code> from a generic layout into an MMA layout matching the tensor-core instruction it will become. <code>remove_layout_conversions</code> runs again immediately after, because accelerating a matmul creates conversions that usually can be propagated away.</p>
+
+<h3>Phase C: the generation fork</h3>
+<p>Then the pipeline forks on capability. This is the most instructive structure in the file — the same source program is scheduled entirely differently depending on what the silicon offers:</p>
+
+<table>
+<thead><tr><th>Pre-Ampere (&lt;80)</th><th>Ampere / Hopper (80–99)</th><th>Blackwell (100+)</th></tr></thead>
+<tbody>
+<tr>
+<td>Just <code>triton_licm</code>. No async copy hardware, so no software pipelining is attempted.</td>
+<td>Loop prep (<code>fuse_nested_loops</code>, LICM), then <code>hopper_warpspec</code> (Meta's warp specialization, Hopper only), then the shared pipeliner trio: <code>assign_latencies</code> → <code>schedule_loops</code> → <code>pipeline(num_stages)</code>.</td>
+<td>Loop prep, then tensor-memory work — <code>optimize_accumulator_init</code>, <code>hoist_tmem_alloc</code>, <code>promote_lhs_to_tmem</code> — then <code>assign_latencies</code> → <code>schedule_loops</code> → <code>warp_specialize</code> → <code>pipeline</code> → <code>optimize_partition_warps</code> → <code>remove_tmem_tokens</code>.</td>
+</tr>
+</tbody>
+</table>
+
+<p>Notice what stays fixed across the two modern branches: latency assignment, loop scheduling, and pipelining are the <em>shared</em> upstream passes. What changes is what surrounds them — Hopper wraps them with its warp-specialization transform, Blackwell interleaves them with tensor-memory (TMEM) management and the upstream <code>warp_specialize</code>. Generational features slot <em>around</em> a stable pipelining core.</p>
+
+<h3>Phase D: rejoin and lower toward hardware ops</h3>
+<p>All branches then rejoin for cleanup and hardware-specific lowering: <code>prefetch</code> (only on <code>capability//10 == 8</code> — Hopper and later have better mechanisms), <code>coalesce_async_copy</code>, the TMEM layout optimizations (<code>optimize_tmem_layouts</code>, <code>tmem_load_reduce</code>, <code>interleave_tmem</code>), <code>tma_lowering</code> on SM90+ (descriptor loads become real TMA ops), <code>remove_layout_conversions</code> once more, <code>reduce_data_duplication</code>, <code>reorder_instructions</code>, then correctness passes that only exist because of NVIDIA's memory model: <code>fence_insertion</code> and <code>hoist_mbarrier_lifecycle</code>. <code>lower_mma</code> converts the abstract MMA ops into their final pre-LLVM form. The stage ends by recording <code>metadata["tensordesc_meta"]</code> — the host side will need to know which arguments are TMA descriptors.</p>
+
+<div class="callout pitfall">
+<span class="co-label">Keep in mind</span>
+<p>Count how many times <code>remove_layout_conversions</code> runs in this stage: after initial layout assignment, after <code>accelerate_matmul</code>, and again after TMA lowering. Layout-changing passes create conversions as a by-product; the pipeline's rhythm is <em>transform, then clean up conversions, then transform again</em>. Your pipeline will need the same rhythm.</p>
+</div>
+
+<h2>Stage 3: make_llir — out of MLIR, into LLVM</h2>
+<p>The LLVM stage has two halves. The MLIR half finishes allocation and converts everything to the <code>llvm</code> dialect: <code>allocate_warp_groups</code>, structured control flow to branches (<code>scf_to_cf</code>), then <code>allocate_shared_memory_nv</code> (assign concrete shared-memory offsets, capability-aware) and <code>allocate_tensor_memory</code> (Blackwell TMEM). Then the big one — <code>nvidia.passes.ttgpuir.add_to_llvmir(capability, ptx_version, ...)</code> — applies the whole conversion-pattern library (shared patterns plus NVIDIA's <code>DotOpToLLVM</code> and friends). What remains of the <code>nvgpu</code> dialect is lowered by <code>nvgpu_to_llvm</code>, and <code>di_scope</code> attaches debug locations so profilers can map instructions back to your Python source.</p>
+<p>Two lines matter more than they look:</p>
+
+<pre><code><span class="cm"># the two instrumentation hook points, in order:</span>
+CUDABackend.instrumentation.patch(<span class="st">"ttgpuir_to_llvmir"</span>, pm, mod.context)   <span class="cm"># after memory allocation</span>
+...
+CUDABackend.instrumentation.patch(<span class="st">"llvmir_to_llvm"</span>, pm, mod.context)     <span class="cm"># before di_scope</span>
+</code></pre>
+
+<p>These are how Proton (Triton's profiler) injects its instrumentation passes into any backend without the backend knowing about Proton. Your <code>make_llir</code> must include the same two hook points, at the same places, or profiling silently won't work on your target (Chapter 9 returns to this).</p>
+<p>The LLVM half is plain LLVM embedding: <code>llvm.attach_datalayout(mod, 'nvptx64-nvidia-cuda', ...)</code> sets the target triple and processor, <code>llvm.link_extern_libs</code> links libdevice bitcode, and <code>llvm.optimize_module(OPTIMIZE_O3, ...)</code> runs the standard optimization pipeline. The stage also harvests metadata the runtime needs: <code>shared</code> (shared-memory bytes), <code>num_warps</code> (which warp specialization may have <em>changed</em> — the module attribute wins over the option), <code>tmem_size</code>, and the global/profile scratch sizes.</p>
+
+<h2>Stages 4–5: make_ptx and make_cubin</h2>
+<p><code>make_ptx</code> calls <code>llvm.translate_to_asm</code> — LLVM's NVPTX backend — and then does something charmingly low-tech: it extracts the kernel's name with the regex <code>.visible .entry (\w+)</code> and stores it in <code>metadata["name"]</code>, and patches the <code>.version</code> and <code>.target sm_N</code> headers. Text is a fine interchange format when you own both ends.</p>
+<p><code>make_cubin</code> shells out to <code>ptxas</code>, NVIDIA's proprietary assembler, as a subprocess: <code>-lineinfo</code> by default, <code>--regAllocOptLevel=2</code>, plus any user <code>ptx_options</code>. On failure it raises <code>PTXASError</code> containing the exact command line so you can reproduce it by hand. A knob (<code>ptxas_blackwell</code>) selects a different ptxas binary for arch ≥ 100 — toolchains fragment by generation too.</p>
+
+<div class="callout nvidia">
+<span class="co-label">NVIDIA note</span>
+<p>The subprocess design is a deliberate trade: ptxas is closed-source, so it cannot be linked in. The cost is process-spawn latency on every compile and a runtime dependency on finding the right binary. AMD makes the opposite choice (Chapter 7) — its assembler and linker are LLVM, linked directly into the plugin. If your vendor toolchain is a black box, the ptxas pattern — subprocess, explicit version in <code>hash()</code>, reproducible error messages — is the proven shape.</p>
+</div>
+
+<h2>The ideas worth stealing</h2>
+<p>Each flagship feature in this backend decomposes into the same small set of parts. That decomposition — not the feature itself — is what transfers to your hardware.</p>
+
+<h3>TMA: the DMA-engine recipe</h3>
+<p>Hopper's Tensor Memory Accelerator moves whole tiles between global and shared memory from a <em>descriptor</em> — a packed struct describing shape, strides, and swizzling — instead of per-thread addresses. The implementation spans four places: descriptor-aware ops and encodings (<code>OptimizeDescriptorEncoding</code>), the <code>tma_lowering</code> pass that converts descriptor loads into TMA ops, host-side descriptor construction in the driver (<code>fill_tma_descriptor_tiled</code> / <code>fill_tma_descriptor_im2col</code> in <code>driver.c</code>), and <code>tensordesc_meta</code> in the metadata to tell the launcher which kernel arguments are descriptors. If your chip has any descriptor-driven DMA engine, copy this recipe wholesale: an op that carries the descriptor type, a lowering pass, a host-side fill function, and launcher plumbing.</p>
+
+<h3>The MMA lowering family</h3>
+<p><code>lib/TritonNVIDIAGPUToLLVM/DotOpToLLVM/</code> contains one file per tensor-core generation: <code>MMAv2</code> (Ampere-style <code>mma.sync</code>), <code>WGMMA</code> (Hopper warp-group MMA), <code>MMAv5</code> (Blackwell <code>tcgen05</code>). Upstream's shared <code>accelerate_matmul</code> chooses the target layout; these files emit the instructions. The split is the lesson: <em>selection</em> is a reusable layout decision, <em>emission</em> is a per-generation pattern file. Your matrix unit gets one emission file per generation and reuses the selection machinery.</p>
+
+<h3>TMEM: when new memory spaces appear</h3>
+<p>Blackwell added tensor memory — a dedicated on-chip space for accumulators. Supporting it required an allocation pass (<code>allocate_tensor_memory</code>), hoisting and promotion passes (<code>hoist_tmem_alloc</code>, <code>promote_lhs_to_tmem</code>), layout optimizations, and barrier insertion (<code>tmem_barrier_insertion</code>). A new memory space is never one pass; it is an allocation story, a placement story, and a synchronization story. Budget accordingly if your hardware has scratchpads or exotic buffers.</p>
+
+<h3>Warp specialization, twice</h3>
+<p>The repo contains <em>two</em> warp-specialization implementations: Meta's <code>hopper/</code> autoWS (used on Hopper via <code>add_hopper_warpspec</code>) and the upstream <code>WarpSpecialization/</code> passes (used on Blackwell via <code>add_warp_specialize</code>). Both split a loop's work across warp groups — some warps issue memory operations, others compute — turning a latency-hiding problem into a dataflow problem. The NVWS dialect underneath models the communication with <em>arefs</em> (async references): typed handles pairing a buffer with the barriers that guard it. If you build producer/consumer execution on your hardware, an aref-like abstraction keeps the barrier arithmetic out of every individual pass.</p>
+
+<h3>Clusters and CLC</h3>
+<p>CTA clusters (<code>plan_cta</code>, fences, cluster barriers) and Blackwell's cluster launch control (<code>to_clc</code> / <code>lower_clc</code>) show the same shape at block granularity: an opt-in option, a legality check in <code>parse_options</code>, a planning pass early, a lowering pass late.</p>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li>The NVIDIA backend = a thin options-and-stages Python layer over a C++ pass library exposed as <code>nvidia.passes.*</code> from <code>triton_nvidia.cc</code>.</li>
+<li><code>make_ttgir</code> is phase-structured: enter GPU world → fix layouts → generation-specific scheduling fork → rejoin, lower, clean up conversions repeatedly.</li>
+<li><code>make_llir</code> must carry the two <code>instrumentation.patch</code> hook points; metadata harvested here (<code>shared</code>, <code>num_warps</code>, scratch sizes) is the runtime's lifeline.</li>
+<li>Every hardware feature is the same recipe: dialect op + lowering pass + (allocation and barriers if it is a memory space) + (driver support if the host participates).</li>
+</ul>
+</div>

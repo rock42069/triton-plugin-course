@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>09. The Runtime Side: Drivers and Launchers · Writing a Third-Party Triton Backend</title>
+<meta name="description" content="A course on building third-party Triton compiler backend plugins.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Source+Serif+4:ital,opsz,wght@0,8..60,400..700;1,8..60,400..700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../css/course.css">
+</head>
+<body>
+<button class="menu-btn" aria-label="Toggle chapter list">☰ Chapters</button>
+<div class="shell">
+<nav class="sidebar" aria-label="Chapters"><a class="brand" href="../index.html"><span class="trident">Ψ</span> Writing a Third-Party<br>Triton Backend<small>A course on the Triton plugin system</small></a><div class="nav-part"><p class="nav-part-label">Part I — Fundamentals</p><ol><li><a href="../chapters/01-why-triton.html"><span class="chno">01</span>What Triton Is, and Why Backends Exist</a></li><li><a href="../chapters/02-compilation-journey.html"><span class="chno">02</span>The Compilation Journey</a></li><li><a href="../chapters/03-mlir-crash-course.html"><span class="chno">03</span>Just Enough MLIR</a></li><li><a href="../chapters/04-tritongpu-dialect.html"><span class="chno">04</span>The TritonGPU Dialect and Layouts</a></li><li><a href="../chapters/05-backend-contract.html"><span class="chno">05</span>The Backend Contract</a></li></ol></div><div class="nav-part"><p class="nav-part-label">Part II — Things to Keep in Mind</p><ol><li><a href="../chapters/06-nvidia-backend.html"><span class="chno">06</span>Inside the NVIDIA Backend</a></li><li><a href="../chapters/07-amd-backend.html"><span class="chno">07</span>Inside the AMD Backend</a></li><li><a href="../chapters/08-shared-infrastructure.html"><span class="chno">08</span>Shared Infrastructure You Should Reuse</a></li><li><a class="current" href="../chapters/09-runtime-driver.html"><span class="chno">09</span>The Runtime Side: Drivers and Launchers</a></li><li><a href="../chapters/10-upstream-churn.html"><span class="chno">10</span>Living with Upstream</a></li></ol></div><div class="nav-part"><p class="nav-part-label">Part III — Writing Your Plugin</p><ol><li><a href="../chapters/11-ecosystem-tour.html"><span class="chno">11</span>A Tour of Real Third-Party Backends</a></li><li><a href="../chapters/12-scaffold.html"><span class="chno">12</span>Scaffolding Your Plugin, Step by Step</a></li><li><a href="../chapters/13-optimization-playbook.html"><span class="chno">13</span>The Optimization Playbook</a></li><li><a href="../chapters/14-best-practices.html"><span class="chno">14</span>Best Practices, Testing, and Shipping</a></li></ol></div></nav><div class="main"><main class="content"><p class="ch-eyebrow">Part II — Things to Keep in Mind · Chapter 09</p>
+<h1>The Runtime Side: Drivers and Launchers</h1>
+<p class="ch-lede">Half of a backend never touches MLIR at all. Once the compiler has produced a binary, someone must load it onto a device, marshal Python arguments into a real kernel launch, and time the result for the autotuner. That someone is your driver — and its contract is stricter, and less documented, than the compiler's.</p>
+
+<div class="rail">
+  <span class="stage">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage">TTIR</span><span class="arrow">→</span>
+  <span class="stage">TTGIR</span><span class="arrow">→</span>
+  <span class="stage">LLIR</span><span class="arrow">→</span>
+  <span class="stage lit">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>The driver is the runtime half of the backend pair: it answers "is my hardware present?", loads compiled binaries, and provides the launcher that actually fires kernels.</li>
+<li>Much of its contract is <em>implicit</em>: the runtime hard-requires attributes like <code>self.utils</code> and <code>self.launcher_cls</code> that no abstract base class enforces.</li>
+<li>The in-tree drivers ship a single generic C launcher compiled once, specialized per kernel by <em>data</em> rather than generated code — a design worth copying once your backend matures.</li>
+</ul>
+</div>
+
+<h2>How Triton picks a driver</h2>
+<p>At import time, Triton discovers every installed backend as a <code>(compiler, driver)</code> pair (Chapter 5). But discovery only says what <em>could</em> run; something must decide what <em>does</em> run on this machine. That is <code>_create_driver()</code> in <code>python/triton/runtime/driver.py</code>, and its rule is blunt: ask every driver class <code>is_active()</code>, and require that <strong>exactly one</strong> says yes. Zero active drivers is an error; two active drivers is also an error. The escape hatch is the <code>TRITON_DEFAULT_BACKEND</code> environment variable, which names a backend explicitly and skips the vote.</p>
+<p>This shapes how you write <code>is_active()</code>. It must be cheap (it runs at first kernel launch), it must not crash on machines without your hardware, and it must be <em>honest</em> — returning <code>True</code> optimistically on a machine that also has an NVIDIA GPU makes Triton unusable for everyone. The in-tree implementations show the two styles: AMD checks <code>torch.cuda.is_available() and torch.version.hip is not None</code>; NVIDIA goes deeper with a <code>_cuda_driver_is_active()</code> check that looks for live CUDA contexts and works even without torch installed.</p>
+<p>The active driver is exposed as <code>triton.runtime.driver.active</code>, and a <code>DriverConfig</code> object lets tests override it (<code>set_active()</code> / <code>reset_active()</code>).</p>
+
+<h2>The explicit contract: <code>DriverBase</code></h2>
+<p><code>python/triton/backends/driver.py</code> declares the abstract surface:</p>
+
+<pre><code><span class="kw">class</span> <span class="fn">DriverBase</span>(metaclass=ABCMeta):
+    <span class="kw">@classmethod</span>
+    <span class="kw">@abstractmethod</span>
+    <span class="kw">def</span> <span class="fn">is_active</span>(self): ...
+    <span class="kw">@abstractmethod</span>
+    <span class="kw">def</span> <span class="fn">map_python_to_cpp_type</span>(self, ty: str) -&gt; str: ...
+    <span class="kw">@abstractmethod</span>
+    <span class="kw">def</span> <span class="fn">get_current_target</span>(self): ...        <span class="cm"># -&gt; GPUTarget</span>
+    <span class="kw">@abstractmethod</span>
+    <span class="kw">def</span> <span class="fn">get_active_torch_device</span>(self): ...
+    <span class="kw">@abstractmethod</span>
+    <span class="kw">def</span> <span class="fn">get_benchmarker</span>(self) -&gt; Benchmarker: ...
+</code></pre>
+
+<p><code>get_current_target()</code> is the hinge between runtime and compiler: it returns the <code>GPUTarget(backend, arch, warp_size)</code> that <code>triton.compile</code> uses to select your <code>BaseBackend</code> subclass and parameterize the whole pipeline. NVIDIA returns <code>GPUTarget("cuda", major*10+minor, 32)</code>; AMD returns <code>GPUTarget("hip", arch, warpSize)</code> with the wavefront size read from device properties, because it genuinely varies (32 on RDNA, 64 on CDNA).</p>
+<p>If your device is driven through torch, subclass <code>GPUDriver</code> instead of <code>DriverBase</code> — it wires up <code>get_device_capability</code>, <code>get_current_device</code>, <code>set_current_device</code>, and <code>get_current_stream</code> (via <code>torch._C._cuda_getCurrentRawStream</code>) for you, plus a torch-backed default for profile scratch allocation.</p>
+
+<h2>The implicit contract: what the runtime actually reaches for</h2>
+<p>Here is the part that trips up every new backend author: the abstract methods above are not enough. <code>CompiledKernel</code> and the launcher machinery reach directly into attributes of your driver instance that no metaclass checks. Miss one and you get an <code>AttributeError</code> at first launch, not a clean error at import.</p>
+
+<table>
+<thead><tr><th>You must provide</th><th>Who calls it</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td><code>utils.load_binary(name, kernel, shared, device)</code></td><td><code>CompiledKernel._init_handles()</code></td><td>Loads your binary; returns <code>(module, function, n_regs, n_spills, n_max_threads)</code></td></tr>
+<tr><td><code>utils.unload_module</code></td><td>kernel teardown</td><td>Releases the loaded module</td></tr>
+<tr><td><code>utils.get_device_properties(device)</code></td><td><code>_init_handles()</code>, proton</td><td>Dict with at least <code>max_shared_mem</code></td></tr>
+<tr><td><code>utils.launch</code>, <code>utils.build_signature_metadata</code></td><td>the launcher</td><td>The generic launch entry point and its per-kernel argument metadata</td></tr>
+<tr><td><code>launcher_cls</code></td><td><code>CompiledKernel._init_handles()</code></td><td>Constructed as <code>launcher_cls(src, metadata)</code>; instances do the launch</td></tr>
+<tr><td><code>get_device_interface()</code></td><td>runtime, autotuner</td><td>The torch device module (e.g. <code>torch.cuda</code>)</td></tr>
+<tr><td><code>get_empty_cache_for_benchmark()</code> / <code>clear_cache(cache)</code></td><td><code>do_bench</code></td><td>L2 flushing between timing runs</td></tr>
+<tr><td><code>get_benchmarker()</code></td><td>autotuner</td><td>Usually just <code>triton.testing.do_bench</code></td></tr>
+<tr><td><code>allocate_default_profile_scratch(size, alignment, stream)</code></td><td>launcher, when proton is active</td><td>Device buffer for instrumentation output</td></tr>
+</tbody>
+</table>
+
+<div class="callout pitfall">
+<span class="co-label">Keep in mind</span>
+<p>The base class raises <code>NotImplementedError</code> for <code>allocate_default_profile_scratch</code> — your backend imports fine, launches fine, and fails only when a user turns on the profiler. Test the implicit contract deliberately; the type system will not do it for you.</p>
+</div>
+
+<h2>From <code>kernel[grid](args)</code> to a device launch</h2>
+<p>Follow one launch end to end. When a user writes <code>add_kernel[(1024,)](x, y, out, n, BLOCK=1024)</code>, <code>CompiledKernel.__getitem__(grid)</code> returns a runner that calls:</p>
+
+<pre><code>self.run(grid0, grid1, grid2, stream, self.function,
+         self.packed_metadata, launch_metadata,
+         launch_enter_hook, launch_exit_hook, *args)
+</code></pre>
+
+<p><code>self.run</code> is an instance of your <code>launcher_cls</code>, built once per compiled kernel from the source and metadata. Note what flows through: <code>packed_metadata</code> is whatever your compiler's <code>pack_metadata()</code> returned — both in-tree backends pack <code>(num_warps, num_ctas, shared)</code>, because those are exactly the values the underlying launch API needs alongside the grid. This is the moment where the compile-time and run-time halves of your backend shake hands, and you control both sides of the handshake.</p>
+<p>Before any of this, <code>_init_handles()</code> runs two sanity checks you should be grateful for: <code>metadata.shared &lt;= max_shared_mem(device)</code> (the kernel's shared-memory footprint fits the hardware) and <code>num_warps * warp_size &lt;= n_max_threads</code> (the block shape is launchable, using the <code>n_max_threads</code> your <code>load_binary</code> reported). It also fires the <code>kernel_load_start_hook</code> / <code>kernel_load_end_hook</code> knobs, which profilers listen to.</p>
+
+<h2>One generic launcher, specialized by data</h2>
+<p>The launcher's real work is argument marshalling: turning a tuple of Python objects — tensors, ints, floats, constexprs to skip — into a correctly-typed argument buffer for the device API, fast enough that launch overhead does not dominate small kernels. There are two schools of design:</p>
+<ul>
+<li><strong>Codegen per kernel.</strong> The launcher class generates C source specialized to this kernel's signature, compiles it at runtime, and caches the extension. This was Triton's historical approach, and it is the easiest to start with for a new backend: string-template a C file, call <code>compile_module_from_src</code>, done.</li>
+<li><strong>One generic launcher, data-driven.</strong> The current NVIDIA design. <code>third_party/nvidia/backend/driver.c</code> (~1600 lines) is compiled <em>once</em> via <code>compile_module_from_file</code>; per-kernel specialization is a data structure, not code. <code>build_signature_metadata(flat_signature)</code> precomputes how each argument is extracted and converted, and a list of <code>PyKernelArg</code> annotations (with tags like <code>ARG_CONSTEXPR</code>, <code>ARG_KERNEL</code>, <code>ARG_TUPLE</code>) tells the generic <code>launch</code> function what to do with each slot.</li>
+</ul>
+<p>The data-driven design compiles one extension per process instead of one per kernel — better cold-start, no compiler needed at runtime after the first build, and one launcher to debug instead of thousands of generated variants. But it is more code up front. A reasonable plugin trajectory is: start with codegen (a day of work), migrate to the generic design when launch overhead or first-run latency starts to matter.</p>
+
+<div class="callout amd">
+<span class="co-label">AMD note</span>
+<p>AMD's driver shows a third trick worth knowing: its <code>driver.c</code> is read as <em>text</em> and the marker <code>/*py_libhip_search_path*/</code> is substituted with the resolved path of <code>libamdhip64</code> before compilation. Finding that library is itself nontrivial — <code>_get_path_to_hip_runtime_dylib()</code> first checks whether a copy is <em>already mmapped into the process</em> (via <code>dl_iterate_phdr</code>), so the launcher always binds to the same HIP runtime torch is using. If your device runtime can be loaded twice into one process with different versions, steal this.</p>
+</div>
+
+<h3>Type mapping</h3>
+<p>Both marshalling designs need a mapping from Triton signature types to C types — that is <code>map_python_to_cpp_type</code> in the abstract contract, and the in-tree drivers' <code>ty_to_cpp</code> helper: <code>*</code> (pointers) become <code>CUdeviceptr</code>, <code>tensordesc*</code> becomes <code>CUtensorMap</code>, floats travel as <code>double</code>, integers as exact-width <code>intN_t</code>. Your version of this table is dictated by your device API's launch ABI; keeping it a single function keeps the two launcher designs interchangeable.</p>
+
+<h2>Scratch buffers: the launcher's hidden arguments</h2>
+<p>Compiled kernels can require device memory that the <em>user never allocated</em>. The compiler records the need in metadata; the launcher must satisfy it at every launch:</p>
+<ul>
+<li><strong>Global scratch.</strong> If the compiler's LLIR stage wrote <code>global_scratch_size</code> / <code>global_scratch_align</code> into metadata, the launcher allocates a buffer of <code>grid_size × num_ctas × size</code> and passes its pointer as a hidden trailing argument.</li>
+<li><strong>Profile scratch.</strong> When proton instrumentation is active, the same pattern applies to <code>profile_scratch_size</code> / <code>profile_scratch_align</code>. The allocation routes through <code>triton.runtime._allocation._profile_allocator</code> if the profiler installed one, else falls back to your driver's <code>allocate_default_profile_scratch</code>.</li>
+</ul>
+<p>This is why Chapter 5 insisted your compiler stages write those metadata keys even when the values are zero: the launcher reads them unconditionally.</p>
+
+<h2>Tensor descriptors at launch time</h2>
+<p>Hardware DMA engines (NVIDIA's TMA, AMD's TDM) consume <em>descriptors</em> — opaque structures encoding a tensor's shape, strides, and tiling — and those descriptors are built on the <em>host</em>, at launch. Triton ships shared helpers in <code>backends/driver.py</code> so every backend does not reinvent the plumbing: <code>expand_signature(signature, tensordesc_meta, descriptor_type)</code> rewrites the signature so one Python-level descriptor argument becomes the right set of device-level arguments, and <code>wrap_handle_tensordesc_impl(launcher, signature, tensordesc_meta, make_tensordesc_arg)</code> wraps your launcher so descriptors are materialized before each launch. You supply only the vendor-specific <code>make_tensordesc_arg</code>: NVIDIA's utils expose <code>fill_tma_descriptor_tiled</code> and <code>fill_tma_descriptor_im2col</code> to populate a <code>CUtensorMap</code>; AMD's expose <code>create_tdm_descriptor</code>. The <code>tensordesc_meta</code> your compiler stored in metadata (Chapter 6 and 7 both end their TTGIR stage with <code>mod.get_tensordesc_metadata()</code>) is what feeds this machinery — another compile-time/run-time handshake.</p>
+
+<h2>Benchmarking: the autotuner's dependency on you</h2>
+<p><code>triton.autotune</code> works by timing candidate configs, and it times them through <em>your</em> driver: <code>get_benchmarker()</code> returns the timing function (both in-tree drivers return <code>triton.testing.do_bench</code>), and <code>do_bench</code> in turn calls <code>get_empty_cache_for_benchmark()</code> to allocate a large buffer and <code>clear_cache(cache)</code> to overwrite it between runs — flushing the L2 so each timing run sees cold caches rather than the previous run's hot lines. If you stub these out, autotuning silently returns garbage rankings: every config after the first measures warm-cache performance. Implement them early; they are three small methods and the autotuner is how users will actually judge your backend.</p>
+
+<h2>Runtime hooks</h2>
+<p>Finally, the runtime exposes observation points in <code>knobs.runtime</code> that tools — profilers, loggers, your own CI harness — attach to: <code>launch_enter_hook</code> / <code>launch_exit_hook</code> (passed into every launcher call, as you saw in the launch signature above), <code>kernel_load_start_hook</code> / <code>kernel_load_end_hook</code> (fired around <code>load_binary</code>), and <code>kernel_unload_hook</code>. Your launcher does not implement these — it <em>forwards</em> them faithfully. The enter/exit hooks in particular arrive as arguments to the launcher call; a launcher that drops them breaks proton and every tool built on it.</p>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li>Driver selection is a vote: exactly one <code>is_active()</code> driver may say yes, so make yours cheap, crash-proof, and honest.</li>
+<li>The real driver contract is larger than the ABC: <code>utils</code> (load_binary, get_device_properties, launch, build_signature_metadata), <code>launcher_cls</code>, benchmark cache helpers, and profile scratch allocation are all hard-required by callers.</li>
+<li>Launchers marshal Python arguments to your device ABI. Start with generated-C-per-kernel; graduate to the in-tree design of one generic C launcher specialized by signature <em>data</em>.</li>
+<li><code>pack_metadata</code>, scratch sizes, and <code>tensordesc_meta</code> are compile-time promises the launcher redeems at run time — keep the two halves in sync.</li>
+<li>Implement <code>get_benchmarker</code> and the L2-flush helpers early: without them the autotuner ranks configs on warm-cache noise.</li>
+</ul>
+</div>
+<nav class="pagenav"><a class="prev" href="08-shared-infrastructure.html"><span class="dir">Previous</span><span class="title">08. Shared Infrastructure You Should Reuse</span></a><a class="next" href="10-upstream-churn.html"><span class="dir">Next</span><span class="title">10. Living with Upstream</span></a></nav></main><aside class="toc"><p class="toc-label">On this page</p></aside></div></div><script src="../js/course.js"></script></body></html>

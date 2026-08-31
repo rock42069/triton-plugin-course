@@ -1,0 +1,339 @@
+<p class="ch-eyebrow">Part III — Writing Your Plugin · Chapter 12</p>
+<h1>Scaffolding Your Plugin, Step by Step</h1>
+<p class="ch-lede">Everything so far has been preparation. In this chapter you build a backend named <code>mydev</code> from an empty directory to a running vector-add kernel: the Python contract, the driver, the CMake plumbing, and the minimum C++ needed to reuse upstream's lowering. Every step ends in something you can run.</p>
+
+<div class="rail">
+  <span class="stage lit">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage lit">TTIR</span><span class="arrow">→</span>
+  <span class="stage lit">TTGIR</span><span class="arrow">→</span>
+  <span class="stage lit">LLIR</span><span class="arrow">→</span>
+  <span class="stage lit">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>A backend plugin is four artifacts: <code>backend/compiler.py</code>, <code>backend/driver.py</code>, a CMake project exporting <code>init_triton_mydev</code>, and a <code>name.conf</code> that ties them together.</li>
+<li>The fastest path to a working backend is maximal reuse: shared TTIR passes verbatim, the shared TTGIR pipeline with your conversion pass at the end, and <code>TargetInfoBase</code> to unlock upstream's TritonGPU-to-LLVM patterns.</li>
+<li>Build incrementally: vector add first, <code>tt.dot</code> via the FMA fallback long before you touch your matrix unit.</li>
+</ul>
+</div>
+
+<h2>Step 0: Choose your structure</h2>
+<p>Chapter 11 laid out the three structural options. For this walkthrough we use the middle one — a <strong>source plugin</strong> built via <code>TRITON_PLUGIN_DIRS</code>, with Triton vendored as a pinned git submodule, the pattern triton-shared and Cambricon's triton-linalg both use. It keeps your code in its own repository with its own history, while compiling into <code>libtriton.so</code> exactly like the in-tree backends. Record the pin the way triton-shared does — a <code>triton-hash.txt</code> at your repo root holding the upstream commit you build against:</p>
+
+<pre><code>git submodule add https://github.com/triton-lang/triton external/triton
+git -C external/triton rev-parse HEAD &gt; triton-hash.txt
+</code></pre>
+
+<p>Two constraints of this route, known up front: <code>sdist</code> is explicitly unsupported (<code>setup.py</code> raises <code>RuntimeError("sdist cannot be used with TRITON_PLUGIN_DIRS")</code> — plugins are built from source), and the generated binding macro caps the process at <strong>five backend names total, including <code>proton</code></strong>, so a build combining nvidia, amd, proton and yours is fine; a build of six is not.</p>
+
+<h2>Step 1: The skeleton</h2>
+<p>Lay out the repository to mirror the in-tree backends. This is not just convention: <code>setup.py</code> <em>asserts</em> that <code>backend/</code>, <code>backend/compiler.py</code> and <code>backend/driver.py</code> exist, and mirroring the layout keeps a later move in-tree (or to a fork's <code>third_party/</code> slot) a directory copy rather than a refactor.</p>
+
+<div class="figure">
+<div class="stack">
+  <div class="layer"><span>mydev-triton/</span><span class="what">your repository root — what TRITON_PLUGIN_DIRS points at</span></div>
+  <div class="layer"><span>├─ backend/name.conf</span><span class="what">one line: the backend's name</span></div>
+  <div class="layer"><span>├─ backend/compiler.py · driver.py</span><span class="what">the Python contract (Steps 2–3)</span></div>
+  <div class="layer"><span>├─ include/ · lib/</span><span class="what">MLIR dialect, passes, TargetInfo (Step 5)</span></div>
+  <div class="layer"><span>├─ python/triton_mydev.cc</span><span class="what">nanobind module: init_triton_mydev (Step 4)</span></div>
+  <div class="layer"><span>├─ tools/mydev-opt/ · test/</span><span class="what">your opt tool and lit tests (Chapter 14)</span></div>
+  <div class="layer"><span>├─ CMakeLists.txt · triton-hash.txt</span><span class="what">build glue and the upstream pin</span></div>
+  <div class="layer"><span>└─ external/triton/</span><span class="what">the pinned submodule</span></div>
+</div>
+<figcaption>The plugin skeleton. Optional extras: a <code>language/</code> directory is auto-symlinked into <code>triton.language.extra.&lt;x&gt;</code>, and <code>tools/</code> into <code>triton.tools.extra.&lt;x&gt;</code> — that is how backends ship device-specific <code>libdevice</code>-style intrinsics.</figcaption>
+</div>
+
+<h2>Step 2: name.conf and compiler.py</h2>
+<p><code>backend/name.conf</code> is a single line:</p>
+
+<pre><code>mydev
+</code></pre>
+
+<p>Both <code>setup.py</code> and the root CMakeLists read this file to learn your backend's name; it becomes the symlink <code>python/triton/backends/mydev</code>, the entry point <code>mydev = triton.backends.mydev</code>, and the expected symbol <code>init_triton_mydev</code>. Now the compiler. This is a complete, honest minimal <code>BaseBackend</code> — every method here is either abstract in the ABC or called unconditionally by <code>compiler.py</code>, so none of it is optional:</p>
+
+<p class="code-title">backend/compiler.py</p>
+<pre><code><span class="kw">from</span> dataclasses <span class="kw">import</span> dataclass
+<span class="kw">from</span> hashlib <span class="kw">import</span> sha256
+<span class="kw">from</span> triton.backends.compiler <span class="kw">import</span> BaseBackend, GPUTarget
+<span class="kw">from</span> triton._C.libtriton <span class="kw">import</span> ir, passes, llvm, mydev
+
+<span class="kw">@dataclass</span>(frozen=<span class="kw">True</span>)
+<span class="kw">class</span> <span class="fn">MyDevOptions</span>:
+    num_warps: int = <span class="st">4</span>
+    num_ctas: int = <span class="st">1</span>
+    num_stages: int = <span class="st">2</span>
+    warp_size: int = <span class="st">32</span>
+    arch: str = <span class="st">"mydev1"</span>
+    debug: bool = <span class="kw">False</span>
+    sanitize_overflow: bool = <span class="kw">True</span>
+    extern_libs: tuple = <span class="kw">None</span>
+
+    <span class="kw">def</span> <span class="fn">hash</span>(self):
+        <span class="kw">return</span> sha256(<span class="fn">str</span>(self.__dict__).encode()).hexdigest()
+
+<span class="kw">class</span> <span class="fn">MyDevBackend</span>(BaseBackend):
+    binary_ext = <span class="st">"mydevbin"</span>       <span class="cm"># the last stage's extension; stored as bytes</span>
+    instrumentation = <span class="kw">None</span>        <span class="cm"># proton installs itself here (Chapter 9)</span>
+
+    <span class="kw">@staticmethod</span>
+    <span class="kw">def</span> <span class="fn">supports_target</span>(target: GPUTarget):
+        <span class="kw">return</span> target.backend == <span class="st">"mydev"</span>
+
+    <span class="kw">def</span> <span class="fn">hash</span>(self):
+        <span class="cm"># toolchain identity: goes into the compilation cache key.</span>
+        <span class="kw">return</span> f<span class="st">"{mydev_toolchain_version()}-{self.target.arch}"</span>
+
+    <span class="kw">def</span> <span class="fn">parse_options</span>(self, opts: dict) -&gt; MyDevOptions:
+        args = {k: v <span class="kw">for</span> k, v <span class="kw">in</span> opts.items() <span class="kw">if</span> k <span class="kw">in</span> MyDevOptions.__dataclass_fields__}
+        args[<span class="st">"arch"</span>] = self.target.arch
+        <span class="kw">return</span> MyDevOptions(**args)
+
+    <span class="kw">def</span> <span class="fn">load_dialects</span>(self, ctx):
+        mydev.load_dialects(ctx)
+        <span class="kw">if</span> MyDevBackend.instrumentation:
+            MyDevBackend.instrumentation.load_dialects(ctx)
+
+    <span class="kw">def</span> <span class="fn">get_module_map</span>(self):
+        <span class="kw">return</span> {}                 <span class="cm"># later: {"triton.language.extra.libdevice": your impl}</span>
+
+    <span class="kw">def</span> <span class="fn">get_codegen_implementation</span>(self, options):
+        <span class="kw">return</span> {<span class="st">"min_dot_size"</span>: <span class="kw">lambda</span> lhs, rhs: (<span class="st">16</span>, <span class="st">16</span>, <span class="st">16</span>)}
+
+    <span class="kw">def</span> <span class="fn">pack_metadata</span>(self, metadata):
+        <span class="kw">return</span> (metadata.num_warps, metadata.num_ctas, metadata.shared)
+
+    <span class="kw">def</span> <span class="fn">get_target_name</span>(self, options) -&gt; str:
+        <span class="kw">return</span> f<span class="st">"mydev:{options.arch}"</span>
+</code></pre>
+
+<p>Then the stages. <code>add_stages</code> fills an ordered dict mapping a file extension to a callable <code>(module, metadata) → next module</code>; the compilation loop in <code>compiler.py</code> simply walks it. Reuse the shared TTIR pipeline verbatim — both vendors run essentially this exact sequence, and there is nothing hardware-specific in it:</p>
+
+<pre><code>    <span class="kw">def</span> <span class="fn">add_stages</span>(self, stages, options, language):
+        stages[<span class="st">"ttir"</span>] = <span class="kw">lambda</span> src, md: self.make_ttir(src, md, options)
+        stages[<span class="st">"ttgir"</span>] = <span class="kw">lambda</span> src, md: self.make_ttgir(src, md, options)
+        stages[<span class="st">"llir"</span>] = <span class="kw">lambda</span> src, md: self.make_llir(src, md, options)
+        stages[<span class="st">"mydevbin"</span>] = <span class="kw">lambda</span> src, md: self.make_binary(src, md, options)
+
+    <span class="kw">@staticmethod</span>
+    <span class="kw">def</span> <span class="fn">make_ttir</span>(mod, metadata, options):
+        pm = ir.pass_manager(mod.context)
+        pm.enable_debug()
+        passes.common.add_inliner(pm)
+        passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
+        passes.common.add_canonicalizer(pm)
+        passes.ttir.add_combine(pm)
+        passes.ttir.add_reorder_broadcast(pm)
+        passes.common.add_cse(pm)
+        passes.common.add_symbol_dce(pm)
+        passes.ttir.add_loop_unroll(pm)
+        pm.run(mod, <span class="st">"make_ttir"</span>)
+        <span class="kw">return</span> mod
+</code></pre>
+
+<p>The TTGIR stage is where your target enters. The first pass stamps every tensor with a default layout computed from your target string, warp count and warp size; then you run the shared optimizers you learned in Chapters 6–8:</p>
+
+<pre><code>    <span class="kw">@staticmethod</span>
+    <span class="kw">def</span> <span class="fn">make_ttgir</span>(mod, metadata, options):
+        pm = ir.pass_manager(mod.context)
+        pm.enable_debug()
+        passes.ttir.add_convert_to_ttgpuir(
+            pm, f<span class="st">"mydev:{options.arch}"</span>, options.num_warps,
+            options.warp_size, options.num_ctas)
+        <span class="cm"># shared middle-end, straight from the vendor pipelines:</span>
+        passes.ttgpuir.add_coalesce(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.ttgpuir.add_optimize_thread_locality(pm)
+        <span class="cm"># later: your accelerate-matmul, your pipeliner config (Chapter 13)</span>
+        passes.ttgpuir.add_remove_layout_conversions(pm)
+        passes.common.add_cse(pm)
+        passes.common.add_symbol_dce(pm)
+        pm.run(mod, <span class="st">"make_ttgir"</span>)
+        <span class="kw">return</span> mod
+
+    <span class="kw">@staticmethod</span>
+    <span class="kw">def</span> <span class="fn">make_llir</span>(mod, metadata, options):
+        pm = ir.pass_manager(mod.context)
+        pm.enable_debug()
+        passes.convert.add_scf_to_cf(pm)
+        mydev.passes.ttgpuir.add_allocate_shared_memory(pm)
+        passes.ttgpuir.add_allocate_global_scratch_memory(pm)
+        mydev.passes.ttgpuir.add_to_llvmir(pm, options.arch)   <span class="cm"># your conversion (Step 5)</span>
+        passes.common.add_canonicalizer(pm)
+        passes.common.add_cse(pm)
+        pm.run(mod, <span class="st">"make_llir"</span>)
+        <span class="cm"># metadata the runtime requires — see below</span>
+        metadata[<span class="st">"shared"</span>] = mod.get_int_attr(<span class="st">"ttg.shared"</span>)
+        metadata[<span class="st">"num_warps"</span>] = options.num_warps
+        metadata[<span class="st">"global_scratch_size"</span>] = mod.get_int_attr(<span class="st">"ttg.global_scratch_memory_size"</span>)
+        metadata[<span class="st">"global_scratch_align"</span>] = mod.get_int_attr(<span class="st">"ttg.global_scratch_memory_alignment"</span>)
+        metadata[<span class="st">"profile_scratch_size"</span>] = <span class="st">0</span>
+        metadata[<span class="st">"profile_scratch_align"</span>] = <span class="st">1</span>
+        metadata[<span class="st">"tensordesc_meta"</span>] = mod.get_tensordesc_metadata()
+        <span class="cm"># ... llvm.to_module, llvm.optimize_module, return LLVM IR text</span>
+</code></pre>
+
+<p>The final stage, <code>make_binary</code>, invokes whatever your toolchain is — an LLVM target you register, or a shelled-out assembler the way NVIDIA shells out to <code>ptxas</code> — and must set <code>metadata["name"]</code> to the kernel's symbol name (NVIDIA extracts it from the PTX with a regex; do whatever is natural for your format). Its output, keyed <code>mydevbin</code>, is what <code>binary_ext</code> points to and what your driver's <code>load_binary</code> will receive.</p>
+
+<div class="callout pitfall">
+<span class="co-label">Pitfall: discovery requires exactly one class</span>
+<p>Backend discovery scans your <code>compiler.py</code> module and requires <strong>exactly one</strong> concrete <code>BaseBackend</code> subclass (and one <code>DriverBase</code> subclass in <code>driver.py</code>). Zero or two raises <code>RuntimeError</code>. The classic mistake: <code>from triton.backends.nvidia.compiler import CUDABackend</code> at the top of your file for reference — that import puts a second concrete subclass in your namespace and breaks discovery. Import modules, not classes.</p>
+</div>
+
+<div class="callout pitfall">
+<span class="co-label">Pitfall: cache-key hygiene</span>
+<p>The compilation cache key is <code>triton_key() + src.hash() + backend.hash() + options.hash() + env vars</code>. Anything that changes your generated code <em>must</em> flow into one of those — usually <code>backend.hash()</code> (toolchain version, arch) or the options dataclass. If you read an environment variable inside a stage without reflecting it in the key, users get stale binaries served from cache and a bug report you cannot reproduce.</p>
+</div>
+
+<h2>Step 3: driver.py</h2>
+<p>The driver is the runtime half: it answers "is my hardware present?", loads binaries, and launches kernels. The abstract surface is small, but the runtime also hard-requires two attributes the ABC does not declare: <code>self.utils</code> and <code>self.launcher_cls</code>.</p>
+
+<p class="code-title">backend/driver.py</p>
+<pre><code><span class="kw">from</span> triton.backends.compiler <span class="kw">import</span> GPUTarget
+<span class="kw">from</span> triton.backends.driver <span class="kw">import</span> DriverBase
+
+<span class="kw">class</span> <span class="fn">MyDevUtils</span>:
+    <span class="kw">def</span> <span class="fn">__init__</span>(self):
+        <span class="cm"># the vendor pattern: a small C file, compiled once at import time</span>
+        <span class="cm"># via triton.runtime.build.compile_module_from_src, exposing:</span>
+        <span class="cm">#   load_binary(name, kernel, shared, device)</span>
+        <span class="cm">#     -&gt; (module, function, n_regs, n_spills, n_max_threads)</span>
+        <span class="cm">#   get_device_properties(device) -&gt; {"max_shared_mem": ..., ...}</span>
+        <span class="cm">#   launch, build_signature_metadata, unload_module</span>
+        self.mod = compile_mydev_utils()
+
+<span class="kw">class</span> <span class="fn">MyDevLauncher</span>:
+    <span class="kw">def</span> <span class="fn">__init__</span>(self, src, metadata): ...
+    <span class="kw">def</span> <span class="fn">__call__</span>(self, gridX, gridY, gridZ, stream, function,
+                 kernel_metadata, launch_metadata,
+                 launch_enter_hook, launch_exit_hook, *args): ...
+
+<span class="kw">class</span> <span class="fn">MyDevDriver</span>(DriverBase):
+    <span class="kw">def</span> <span class="fn">__init__</span>(self):
+        self.utils = MyDevUtils()
+        self.launcher_cls = MyDevLauncher
+        <span class="fn">super</span>().__init__()
+
+    <span class="kw">@classmethod</span>
+    <span class="kw">def</span> <span class="fn">is_active</span>(cls):
+        <span class="kw">return</span> mydev_runtime_present()      <span class="cm"># cheap, import-safe check</span>
+
+    <span class="kw">def</span> <span class="fn">get_current_target</span>(self):
+        <span class="kw">return</span> GPUTarget(<span class="st">"mydev"</span>, self.utils.mod.current_arch(), <span class="st">32</span>)
+
+    <span class="kw">def</span> <span class="fn">map_python_to_cpp_type</span>(self, ty): ...
+    <span class="kw">def</span> <span class="fn">get_active_torch_device</span>(self): ...
+    <span class="kw">def</span> <span class="fn">get_benchmarker</span>(self):
+        <span class="kw">from</span> triton.testing <span class="kw">import</span> do_bench
+        <span class="kw">return</span> do_bench
+</code></pre>
+
+<p>Three notes from the vendor implementations worth copying. First, if your device is reachable through torch, subclass <code>GPUDriver</code> instead of <code>DriverBase</code> — it wires <code>get_current_stream</code>, device get/set, and a default profile-scratch allocator for free. Second, <code>is_active()</code> must be safe to call when your hardware is <em>absent</em>: every installed backend gets probed at startup, and exactly one may answer yes (users can force yours with <code>TRITON_DEFAULT_BACKEND=mydev</code>). Third, the launcher no longer needs per-kernel C codegen: NVIDIA's <code>driver.c</code> is one generic launcher compiled once, specialized per kernel by a signature-metadata <em>data structure</em> — a design that is simpler to maintain than string-templated C and worth adopting from day one.</p>
+
+<p>This is also why the metadata block at the end of <code>make_llir</code> matters: <code>CompiledKernel</code> checks <code>metadata.shared</code> against <code>get_device_properties(device)["max_shared_mem"]</code>, allocates <code>global_scratch_size</code> per launch, and <code>pack_metadata</code> feeds your launcher its <code>(num_warps, num_ctas, shared)</code> tuple. Miss one field and you fail not at compile time but at first launch, with a <code>KernelMetadata</code> attribute error.</p>
+
+<h2>Step 4: CMake and the binding module</h2>
+<p>Your root <code>CMakeLists.txt</code> mirrors AMD's, nearly line for line:</p>
+
+<p class="code-title">CMakeLists.txt</p>
+<pre><code>include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)   <span class="cm"># tablegen output</span>
+add_subdirectory(include)
+add_subdirectory(lib)
+<span class="kw">if</span>(TRITON_BUILD_PYTHON_MODULE)
+  add_triton_plugin(TritonMyDev ${CMAKE_CURRENT_SOURCE_DIR}/python/triton_mydev.cc
+                    LINK_LIBS TritonMyDevToLLVM)
+  target_link_libraries(TritonMyDev PRIVATE Python3::Module nanobind-static)
+<span class="kw">endif</span>()
+</code></pre>
+
+<p>What happens when Triton's build sees you: the root CMakeLists iterates <code>TRITON_PLUGIN_DIRS</code>, reads each <code>backend/name.conf</code>, appends the name to <code>TRITON_PLUGIN_NAMES</code>, and calls <code>add_subdirectory</code> on your tree. All backend names are joined into the compile definition <code>TRITON_BACKENDS_TUPLE</code>, and <code>python/src/main.cc</code> expands a <code>FOR_EACH_P</code> macro over it (this is where the cap of five names lives), declaring and calling one function per backend. You must therefore export, from the translation unit registered with <code>add_triton_plugin</code>:</p>
+
+<p class="code-title">python/triton_mydev.cc</p>
+<pre><code><span class="kw">void</span> <span class="fn">init_triton_mydev</span>(nanobind::module_ &amp;m) {
+  <span class="kw">auto</span> passes = m.def_submodule(<span class="st">"passes"</span>);
+  <span class="kw">auto</span> ttgpuir = passes.def_submodule(<span class="st">"ttgpuir"</span>);
+  ADD_PASS_WRAPPER_1(<span class="st">"add_to_llvmir"</span>, createConvertTritonMyDevToLLVMPass, std::string);
+  ADD_PASS_WRAPPER_0(<span class="st">"add_allocate_shared_memory"</span>, createAllocateMyDevSharedMemoryPass);
+
+  m.def(<span class="st">"load_dialects"</span>, [](mlir::MLIRContext &amp;ctx) {
+    mlir::DialectRegistry registry;
+    registry.insert&lt;mlir::triton::mydev::MyDevDialect&gt;();
+    ctx.appendDialectRegistry(registry);
+    ctx.loadAllAvailableDialects();
+  });
+}
+</code></pre>
+
+<p>That symbol name is derived from <code>name.conf</code> — misspell one and you get an opaque link error in <code>libtriton.so</code>. The <code>ADD_PASS_WRAPPER_*</code> macros come from <code>python/src/passes.h</code>; they are how every vendor exposes C++ passes to Python. After this, <code>from triton._C.libtriton import mydev</code> works, and the <code>mydev.passes.ttgpuir.add_*</code> calls in your <code>compiler.py</code> resolve.</p>
+
+<p>Your dialect itself is TableGen boilerplate, identical in shape to NVGPU's:</p>
+
+<p class="code-title">include/Dialect/MyDev/IR/CMakeLists.txt</p>
+<pre><code>set(LLVM_TARGET_DEFINITIONS MyDevOps.td)
+mlir_tablegen(Dialect.h.inc -gen-dialect-decls -dialect=mydev)
+mlir_tablegen(Dialect.cpp.inc -gen-dialect-defs -dialect=mydev)
+mlir_tablegen(Ops.h.inc -gen-op-decls)
+mlir_tablegen(Ops.cpp.inc -gen-op-defs)
+add_public_tablegen_target(MyDevTableGen)
+</code></pre>
+
+<p>and your conversion library uses <code>add_triton_library(TritonMyDevToLLVM ... LINK_LIBS PUBLIC TritonGPUToLLVM TritonAnalysis)</code> — <code>add_triton_library</code> registers it into the global <code>TRITON_LIBS</code> property so <code>triton-opt</code> and <code>libtriton.so</code> both pick it up.</p>
+
+<h2>Step 5: The C++ minimum</h2>
+<p>Here is the crucial economy of the whole exercise: you do <em>not</em> write lowerings for reductions, scans, element-wise ops, layout conversions, views, histograms, or control flow. The shared library in <code>lib/Conversion/TritonGPUToLLVM/</code> contains all of those as reusable patterns, written against one abstraction — <code>TargetInfoBase</code> (<code>include/triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h</code>). Implement it, and the patterns become yours. It has ~20 pure virtuals, but only a handful matter on day one:</p>
+
+<table>
+<thead><tr><th>Method</th><th>What to emit</th></tr></thead>
+<tbody>
+<tr><td><code>programId</code></td><td>Read of your block-index register/intrinsic</td></tr>
+<tr><td><code>barrier()</code></td><td>Your block-wide barrier instruction</td></tr>
+<tr><td><code>shuffleXor / shuffleUp / shuffleIdx</code></td><td>Lane shuffles — these power the shared warp-level reduction code</td></tr>
+<tr><td><code>storeDShared / loadDShared</code></td><td>Shared-memory access at an address+offset — powers <code>convert_layout</code> and reductions</td></tr>
+<tr><td><code>ballot</code>, <code>warpSync</code></td><td>Warp vote / sync primitives</td></tr>
+<tr><td><code>printf / assertFail</code></td><td>Can be stubs initially; needed for <code>tl.device_print</code> and asserts</td></tr>
+</tbody>
+</table>
+
+<p>Overridable defaults (<code>getSharedMemoryBanks() = 32</code>, ld/st-matrix support flags, reduction tree arity) let you tune later without touching the shared patterns. NVIDIA's and AMD's implementations (<code>third_party/&lt;vendor&gt;/lib/Triton*GPUToLLVM/TargetInfo.cpp</code>) are the worked examples — AMD's is the better first read because it targets a less exotic ISA surface.</p>
+
+<p>For <code>tt.dot</code>, resist the urge to touch your matrix unit now. <code>FMADotUtility.h</code> in the shared conversion library gives you a scalar-FMA lowering of dot — slow, correct, and enough to run every matmul tutorial. Your MFMA/MMA equivalent is Chapter 13 material, and you will want working end-to-end tests underneath you before you attempt it.</p>
+
+<h2>Step 6: Build and run</h2>
+<pre><code><span class="cm"># build the pinned Triton with your plugin compiled in</span>
+cd external/triton
+git checkout $(cat ../../triton-hash.txt)
+TRITON_PLUGIN_DIRS=/abs/path/to/mydev-triton pip install -e .
+
+<span class="cm"># confirm discovery</span>
+python -c <span class="st">"from triton.backends import backends; print(backends.keys())"</span>
+<span class="cm"># dict_keys(['nvidia', 'amd', 'mydev'])</span>
+
+<span class="cm"># run vector-add; force your backend if another device is also present</span>
+TRITON_DEFAULT_BACKEND=mydev python vector_add.py
+</code></pre>
+
+<p>The install symlinks your <code>backend/</code> into <code>python/triton/backends/mydev</code> and emits the <code>triton.backends</code> entry point, so discovery finds you through the same path as the vendors. When something breaks — and the first run always breaks — your Chapter 3 reflexes apply unchanged: <code>TRITON_KERNEL_DUMP=1 TRITON_DUMP_DIR=./dumps</code> to get every stage's IR on disk, <code>MLIR_ENABLE_DUMP=1</code> to watch each pass, and feeding a dumped <code>.ttgir</code> back through <code>triton.compile</code> to re-enter the pipeline mid-way (the stage loop skips everything up to the extension you feed it).</p>
+
+<h2>Step 7: Grow by milestones</h2>
+<p>The scaffold above compiles kernels; making them <em>good</em> is incremental. Each milestone below is independently testable, and each unlocks the next:</p>
+<ol>
+<li><strong>Vector add.</strong> Loads, stores, <code>program_id</code>, launch plumbing. Proves the whole spine.</li>
+<li><strong>Masked ops and non-trivial shapes.</strong> Predication, boundary handling, <code>tl.where</code>.</li>
+<li><strong>Reductions and scans.</strong> Exercises your shuffles and <code>storeDShared/loadDShared</code> through the shared patterns — softmax is the canonical test.</li>
+<li><strong><code>tt.dot</code> via FMA.</strong> The matmul tutorial runs, slowly. Correctness baseline for everything after.</li>
+<li><strong>Shared-memory staging.</strong> <code>local_alloc</code>, swizzling, the Membar analysis inserting your barriers.</li>
+<li><strong>Your matrix unit.</strong> An accelerate-matmul pass choosing your MMA-style encoding, plus its lowering (Chapter 13).</li>
+<li><strong>Pipelining and async movement.</strong> Adopt the shared pipeliner or build your own schedule, as your hardware dictates (Chapter 13).</li>
+</ol>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li>A plugin is <code>name.conf</code> + <code>compiler.py</code> + <code>driver.py</code> + a CMake project exporting <code>init_triton_&lt;name&gt;</code>; <code>TRITON_PLUGIN_DIRS</code> compiles it into <code>libtriton.so</code>.</li>
+<li>Reuse ruthlessly: shared TTIR passes verbatim, shared TTGIR optimizers, <code>TargetInfoBase</code> + shared conversion patterns, FMA dot fallback.</li>
+<li>The runtime contract is unforgiving about details the ABC doesn't enforce: exactly one concrete class per module, <code>utils</code>/<code>launcher_cls</code> attributes, and the six metadata fields your LLIR stage must write.</li>
+<li>Ship vector-add first. Every optimization in the next chapter assumes a working, tested spine.</li>
+</ul>
+</div>

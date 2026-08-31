@@ -1,0 +1,191 @@
+<p class="ch-eyebrow">Part I — Fundamentals · Chapter 05</p>
+<h1>The Backend Contract</h1>
+<p class="ch-lede">Part I ends where your code begins: the exact Python surface Triton expects from a plugin. Two classes — a compiler and a driver — discovered by convention, plus three escalating mechanisms for wiring your native code into the build. Get this chapter right and everything later is "just" compiler engineering.</p>
+
+<div class="rail">
+  <span class="stage lit">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage lit">TTIR</span><span class="arrow">→</span>
+  <span class="stage lit">TTGIR</span><span class="arrow">→</span>
+  <span class="stage lit">LLIR</span><span class="arrow">→</span>
+  <span class="stage lit">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>A backend is a <code>compiler.py</code> containing exactly one concrete <code>BaseBackend</code> subclass and a <code>driver.py</code> containing exactly one concrete <code>DriverBase</code> subclass — discovered via Python entry points or the in-tree directory scan.</li>
+<li>Beyond the abstract methods, a handful of members are required <em>in practice</em> because the orchestrator calls them unconditionally — this chapter lists all of them.</li>
+<li>Three plugin mechanisms exist, at different coupling levels: build-time source plugins (<code>TRITON_PLUGIN_DIRS</code>), pip-wheel entry points, and the Triton 3.7 runtime extension API.</li>
+</ul>
+</div>
+
+<h2>Discovery: how Triton finds you</h2>
+<p>At import time, <code>python/triton/backends/__init__.py</code> assembles a dict of available backends. By default it iterates Python <strong>entry points</strong> in the group <code>"triton.backends"</code>: any installed package can declare one, and Triton will import <code>&lt;value&gt;.compiler</code> and <code>&lt;value&gt;.driver</code> from it. With <code>TRITON_BACKENDS_IN_TREE=1</code>, it instead just scans the <code>triton/backends/</code> directory and imports <code>triton.backends.&lt;name&gt;.compiler</code> for each subdirectory — a fast path that skips metadata scanning.</p>
+<p>Either way, both modules are fed through <code>_find_concrete_subclasses</code>, which scans the module namespace and demands <strong>exactly one</strong> non-abstract subclass of the expected base — <code>BaseBackend</code> in <code>compiler.py</code>, <code>DriverBase</code> in <code>driver.py</code>. The pair is stored in a frozen <code>Backend</code> dataclass, keyed by name.</p>
+
+<div class="callout pitfall">
+<span class="co-label">Keep in mind</span>
+<p>"Exactly one concrete subclass" is enforced on <em>everything visible in the module</em>. Write <code>from triton.backends.nvidia.compiler import CUDABackend</code> at the top of your <code>compiler.py</code> — say, to crib a helper — and discovery now sees two concrete <code>BaseBackend</code> subclasses and raises <code>RuntimeError</code>. Import modules, not classes, or import inside functions.</p>
+</div>
+
+<p>Selection happens per-compilation: <code>make_backend(target)</code> keeps the backend whose <code>supports_target()</code> accepts the <code>GPUTarget</code>. The target itself is a three-field frozen dataclass, and it is the identity your driver asserts and your compiler claims:</p>
+
+<pre><code><span class="kw">@dataclass</span>(frozen=<span class="st">True</span>)
+<span class="kw">class</span> <span class="fn">GPUTarget</span>:
+    backend: str            <span class="cm"># "cuda", "hip", "mydev"</span>
+    arch: Union[int, str]   <span class="cm"># 90 for sm_90, "gfx942", whatever you choose</span>
+    warp_size: int
+</code></pre>
+
+<h2>BaseBackend: the compiler half</h2>
+<p>The abstract interface is small. Here is all of it, plus the members that are not formally abstract but are called unconditionally by the orchestrator — omit them and you fail at runtime instead of class-definition time:</p>
+
+<table>
+<thead><tr><th>Member</th><th>Kind</th><th>What it must do</th></tr></thead>
+<tbody>
+<tr><td><code>supports_target(target)</code></td><td>abstract, static</td><td>Return True only for your <code>GPUTarget</code>s — this is how <code>make_backend</code> picks you</td></tr>
+<tr><td><code>hash()</code></td><td>abstract</td><td>Backend identity for the cache key; include your toolchain version and arch</td></tr>
+<tr><td><code>parse_options(dict)</code></td><td>abstract</td><td>Kwargs dict → frozen options dataclass; defaults, derived values, legality checks</td></tr>
+<tr><td><code>add_stages(stages, options, language)</code></td><td>abstract</td><td>Fill the ordered <code>ext → callable</code> stage map. Note: the ABC declares two parameters, but the orchestrator calls it with three — the <code>language</code> arg distinguishes <code>Language.TRITON</code> from <code>Language.GLUON</code></td></tr>
+<tr><td><code>load_dialects(context)</code></td><td>abstract</td><td>Register your MLIR dialects into the fresh <code>MLIRContext</code></td></tr>
+<tr><td><code>get_module_map()</code></td><td>abstract</td><td>Map interface modules to device implementations, e.g. your <code>libdevice</code> equivalent</td></tr>
+<tr><td><code>pack_metadata(metadata)</code></td><td>required in practice</td><td>Extract the per-launch tuple; in-tree backends return <code>(num_warps, num_ctas, shared)</code></td></tr>
+<tr><td><code>get_codegen_implementation(options)</code></td><td>required in practice</td><td>Dict of frontend hooks; <code>"min_dot_size"</code> is consulted for every <code>tt.dot</code></td></tr>
+<tr><td><code>self.binary_ext</code></td><td>required in practice</td><td>Set in <code>__init__</code> (<code>"cubin"</code>, <code>"hsaco"</code>, yours); tells the runtime which asm entry is the loadable binary</td></tr>
+<tr><td><code>get_target_name(options)</code></td><td>required in practice</td><td>Human-readable target string, used by profiling</td></tr>
+<tr><td><code>instrumentation</code></td><td>class attr, default <code>None</code></td><td>Hook point Proton assigns to; honor it at the documented pipeline points (Chapter 9)</td></tr>
+</tbody>
+</table>
+
+<p>The options object deserves its own habit: make it a <strong>frozen dataclass</strong>, like <code>CUDAOptions</code> and <code>HIPOptions</code>. Frozen means hashable, and its <code>hash()</code> feeds the cache key — so every field that changes codegen automatically invalidates the cache, and nothing mutates options mid-pipeline. The in-tree examples also show the idiom of deriving fields in <code>__post_init__</code> (AMD computes <code>warp_size</code> from the arch string there) and validating in <code>parse_options</code> (NVIDIA rejects <code>num_ctas &gt; 1</code> before Hopper).</p>
+
+<h2>DriverBase: the runtime half</h2>
+<p>The driver answers a different question: not "how do I compile?" but "am I here, and how do I run things?" Its abstract methods: <code>is_active()</code> (class method — is your hardware present? exactly one driver may say yes, unless <code>TRITON_DEFAULT_BACKEND</code> forces the choice), <code>get_current_target()</code> (report the <code>GPUTarget</code> that selects your compiler), <code>get_active_torch_device()</code>, <code>get_benchmarker()</code> (usually <code>triton.testing.do_bench</code>), and <code>map_python_to_cpp_type()</code>.</p>
+<p>As with the compiler, the real contract is wider than the ABC. The runtime hard-requires two attributes on the driver instance:</p>
+<ul>
+<li><code>self.utils</code> — an object exposing <code>load_binary(name, kernel, shared, device)</code> returning <code>(module, function, n_regs, n_spills, n_max_threads)</code>, plus <code>get_device_properties(device)</code> returning at least <code>max_shared_mem</code> (checked against <code>metadata.shared</code> before the first launch), and the launch entry point itself. In-tree, this is a C extension compiled at runtime from <code>driver.c</code>.</li>
+<li><code>self.launcher_cls</code> — a class constructed as <code>launcher_cls(src, metadata)</code>; instances are called with <code>(gridX, gridY, gridZ, stream, function, packed_metadata, launch_metadata, enter_hook, exit_hook, *args)</code> for every kernel launch.</li>
+</ul>
+<p>If your device speaks through PyTorch, subclass <code>GPUDriver</code> instead of <code>DriverBase</code> — it wires <code>get_current_stream</code>, device get/set, and a default profile-scratch allocator through torch, leaving you the genuinely device-specific parts. Chapter 9 walks through a full driver, including the launcher-generation trick both in-tree backends use.</p>
+
+<h2>Three plugin mechanisms, three coupling levels</h2>
+<p>So far, the Python contract. Your backend also has native code — dialects, passes, lowerings — that must be built and registered. Triton offers three mechanisms, added over the years, and they layer rather than compete:</p>
+
+<table>
+<thead><tr><th></th><th>1 · Source plugin</th><th>2 · Entry-point wheel</th><th>3 · Runtime extension</th></tr></thead>
+<tbody>
+<tr><td>Wired by</td><td><code>TRITON_PLUGIN_DIRS</code> at Triton build time</td><td><code>triton.backends</code> entry point at install time</td><td><code>TRITON_PLUGIN_PATHS</code> / <code>extend_with()</code> at run time</td></tr>
+<tr><td>Native code</td><td>Compiled <em>into</em> <code>libtriton.so</code> alongside NVIDIA/AMD</td><td>You ship your own prebuilt extension</td><td>Shared library dlopened by Triton</td></tr>
+<tr><td>Can add</td><td>Full backend: dialects, passes, stages, driver</td><td>Full backend (Python side; native code is your problem)</td><td>Passes, dialects, custom ops, pipeline edits — not (yet) a whole backend</td></tr>
+<tr><td>Coupling</td><td>Highest — you build Triton from source</td><td>Medium — ABI-compatible wheel per Triton release</td><td>Lowest — but Triton 3.7+, and needs <code>TRITON_EXT_ENABLED=1</code> builds</td></tr>
+<tr><td>Users</td><td>triton-shared, Cambricon, historical Intel</td><td>The direction upstream is pushing (triton-ext)</td><td>Pass experiments, instrumentation, pipeline tweaks</td></tr>
+</tbody>
+</table>
+
+<h3>Mechanism 1: the build-time source plugin</h3>
+<p>Set <code>TRITON_PLUGIN_DIRS=/abs/path/to/your/plugin</code> before building Triton from source, and <code>setup.py</code>'s <code>BackendInstaller.copy_externals()</code> adopts your directory as if it lived in <code>third_party/</code>. The required layout is checked by assertions:</p>
+
+<pre><code>myplugin/
+├── backend/
+│   ├── name.conf        <span class="cm"># one line: your backend's name, e.g. "mydev"</span>
+│   ├── compiler.py      <span class="cm"># the BaseBackend subclass</span>
+│   └── driver.py        <span class="cm"># the DriverBase subclass</span>
+├── language/            <span class="cm"># optional → symlinked as triton.language.extra.*</span>
+├── tools/               <span class="cm"># optional → symlinked as triton.tools.extra.*</span>
+└── CMakeLists.txt       <span class="cm"># your native code</span>
+</code></pre>
+
+<p>Three mechanics worth knowing before they surprise you. The <code>backend/</code> directory is <strong>symlinked</strong> (not copied) into <code>python/triton/backends/&lt;name&gt;</code> — edits to your source take effect without reinstalling. Source distributions are refused outright (<code>sdist cannot be used with TRITON_PLUGIN_DIRS</code>) — this mechanism is a from-source workflow. And on the CMake side, the root build reads your <code>name.conf</code>, does <code>add_subdirectory()</code> on your tree into <code>third_party/&lt;name&gt;</code>, and appends your name to <code>TRITON_BACKENDS_TUPLE</code> — a compile definition that <code>python/src/main.cc</code> expands with a <code>FOR_EACH</code> macro to declare and call:</p>
+
+<pre><code><span class="kw">void</span> <span class="fn">init_triton_mydev</span>(nanobind::module_ &amp;m);   <span class="cm">// you must export exactly this symbol</span>
+<span class="cm">// → becomes importable as: from triton._C.libtriton import mydev</span>
+</code></pre>
+
+<p>Your <code>CMakeLists.txt</code> registers the translation unit defining that function with <code>add_triton_plugin(TritonMyDev mydev.cc LINK_LIBS ...)</code>, and inside it you build <code>mydev.passes.*</code> submodules and a <code>mydev.load_dialects</code> — the objects your <code>compiler.py</code> calls. One hard limit hides in the macro: <code>FOR_EACH</code> is implemented up to five names, and <code>proton</code> always takes one slot — at most five backends total can be compiled in.</p>
+
+<h3>Mechanism 2: entry-point wheels</h3>
+<p>Discovery via the <code>"triton.backends"</code> entry-point group means a backend does not have to be built <em>with</em> Triton at all: a pip-installable package can declare <code>mydev = my_package.backend</code> and ship <code>compiler.py</code>/<code>driver.py</code> plus its own compiled extension. In fact mechanism 1 feeds mechanism 2 — <code>setup.py</code> emits an entry point for every backend it installs. The open challenge is native-code compatibility: your extension must link against the same LLVM/MLIR world as the Triton wheel (one definition of every TypeID per process, or MLIR's registries misbehave), which is why fully-independent binary wheels are still the frontier rather than the norm.</p>
+
+<h3>Mechanism 3: the runtime extension layer (Triton 3.7+)</h3>
+<p>The newest layer loads compiler extensions from shared libraries at JIT time — no Triton rebuild. A library exports <code>tritonGetPluginInfo</code> returning a <code>PluginInfo</code> (versioned: <code>TRITON_PLUGIN_API_VERSION 2</code>) listing passes, dialects, and ops; Triton loads it from <code>TRITON_PLUGIN_PATHS</code>, or Python code loads it explicitly:</p>
+
+<pre><code>passes.plugin.extend_with(<span class="st">"/path/to/libmyext.so"</span>)   <span class="cm"># synthesizes passes.plugin.add_&lt;name&gt;(pm)</span>
+ir.builder.extend_with(<span class="st">"/path/to/libmyext.so"</span>)      <span class="cm"># custom ops on the IR builder</span>
+</code></pre>
+
+<p>To splice such passes into an existing backend's pipeline without forking it, the runtime exposes <code>knobs.runtime.add_stages_inspection_hook</code> — a callable that receives the <code>stages</code> dict after <code>add_stages</code> and may wrap or replace entries. The contract has one sharp edge: the hook must return a <code>(key, hash)</code> pair identifying its modifications, which is folded into the compile cache key — modify the pipeline without saying so, and you will be served binaries compiled by the <em>unmodified</em> pipeline. The worked examples live in <code>examples/plugins/README.md</code> in the Triton tree, and the community collects reusable extensions in <a href="https://github.com/triton-lang/triton-ext">triton-lang/triton-ext</a>. Note the prerequisite: the Triton build must have <code>TRITON_EXT_ENABLED=1</code>, since default builds hide the loader symbols.</p>
+
+<h2>The smallest thing that loads</h2>
+<p>To make the contract concrete, here is a backend at absolute zero — it discovers, activates, and errors helpfully, but compiles nothing yet. Chapter 12 grows this skeleton into a working backend; the point here is how little the contract demands up front:</p>
+
+<p class="code-title">myplugin/backend/compiler.py</p>
+<pre><code><span class="kw">from</span> dataclasses <span class="kw">import</span> dataclass
+<span class="kw">from</span> triton.backends.compiler <span class="kw">import</span> BaseBackend, GPUTarget
+
+<span class="kw">@dataclass</span>(frozen=<span class="st">True</span>)
+<span class="kw">class</span> <span class="fn">MyDevOptions</span>:
+    num_warps: int = <span class="st">4</span>
+    <span class="kw">def</span> <span class="fn">hash</span>(self):
+        <span class="kw">return</span> str(sorted(self.__dict__.items()))
+
+<span class="kw">class</span> <span class="fn">MyDevBackend</span>(BaseBackend):
+    binary_ext = <span class="st">"mybin"</span>
+    instrumentation = <span class="st">None</span>
+
+    <span class="kw">@staticmethod</span>
+    <span class="kw">def</span> <span class="fn">supports_target</span>(target: GPUTarget):
+        <span class="kw">return</span> target.backend == <span class="st">"mydev"</span>
+
+    <span class="kw">def</span> <span class="fn">hash</span>(self):
+        <span class="kw">return</span> f<span class="st">"mydev-toolchain-0.1-{self.target.arch}"</span>
+
+    <span class="kw">def</span> <span class="fn">parse_options</span>(self, opts):
+        <span class="kw">return</span> MyDevOptions(**{k: v <span class="kw">for</span> k, v <span class="kw">in</span> opts.items() <span class="kw">if</span> k <span class="kw">in</span> MyDevOptions.__dataclass_fields__})
+
+    <span class="kw">def</span> <span class="fn">add_stages</span>(self, stages, options, language):
+        <span class="kw">raise</span> NotImplementedError(<span class="st">"chapter 12 fills this in"</span>)
+
+    <span class="kw">def</span> <span class="fn">load_dialects</span>(self, ctx):
+        <span class="kw">pass</span>                          <span class="cm"># no custom dialects yet</span>
+
+    <span class="kw">def</span> <span class="fn">get_module_map</span>(self):
+        <span class="kw">return</span> {}
+
+    <span class="kw">def</span> <span class="fn">get_codegen_implementation</span>(self, options):
+        <span class="kw">return</span> {<span class="st">"min_dot_size"</span>: <span class="kw">lambda</span> lhs, rhs: (<span class="st">16</span>, <span class="st">16</span>, <span class="st">16</span>)}
+
+    <span class="kw">def</span> <span class="fn">pack_metadata</span>(self, metadata):
+        <span class="kw">return</span> (metadata.num_warps, <span class="st">1</span>, metadata.shared)
+
+    <span class="kw">def</span> <span class="fn">get_target_name</span>(self, options):
+        <span class="kw">return</span> f<span class="st">"mydev:{self.target.arch}"</span>
+</code></pre>
+
+<p class="code-title">myplugin/backend/driver.py</p>
+<pre><code><span class="kw">from</span> triton.backends.driver <span class="kw">import</span> DriverBase
+<span class="kw">from</span> triton.backends.compiler <span class="kw">import</span> GPUTarget
+
+<span class="kw">class</span> <span class="fn">MyDevDriver</span>(DriverBase):
+    <span class="kw">@classmethod</span>
+    <span class="kw">def</span> <span class="fn">is_active</span>(cls):
+        <span class="kw">return</span> <span class="st">False</span>            <span class="cm"># flip when your runtime can detect hardware</span>
+
+    <span class="kw">def</span> <span class="fn">get_current_target</span>(self):
+        <span class="kw">return</span> GPUTarget(<span class="st">"mydev"</span>, <span class="st">"v1"</span>, <span class="st">32</span>)
+
+    <span class="kw">def</span> <span class="fn">get_active_torch_device</span>(self): ...
+    <span class="kw">def</span> <span class="fn">get_benchmarker</span>(self): ...
+    <span class="kw">def</span> <span class="fn">map_python_to_cpp_type</span>(self, ty): ...
+</code></pre>
+
+<p>Drop these behind a <code>name.conf</code>, build with <code>TRITON_PLUGIN_DIRS</code> set, and <code>triton.backends.backends["mydev"]</code> exists — your code is inside the machine. Part II now studies what the two production backends put behind this same interface, so that when you fill in <code>add_stages</code> you are copying mastery, not guessing.</p>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li>Discovery demands exactly one concrete <code>BaseBackend</code> in <code>compiler.py</code> and one <code>DriverBase</code> in <code>driver.py</code>; <code>supports_target</code> / <code>is_active</code> decide who runs.</li>
+<li>The real contract exceeds the ABC: <code>pack_metadata</code>, <code>get_codegen_implementation</code>, <code>binary_ext</code>, <code>get_target_name</code>, <code>instrumentation</code>, <code>driver.utils</code>, and <code>launcher_cls</code> are all called unconditionally.</li>
+<li>Frozen options dataclasses feed the cache key for free — put every codegen-affecting flag there.</li>
+<li>Choose your coupling: build-time source plugin (full power, build Triton yourself), entry-point wheel (the distribution goal), or the 3.7 runtime extension API (passes and pipeline edits, with a strict cache-key contract).</li>
+</ul>
+</div>

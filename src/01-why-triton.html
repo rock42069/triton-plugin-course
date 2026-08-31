@@ -1,0 +1,105 @@
+<p class="ch-eyebrow">Part I — Fundamentals · Chapter 01</p>
+<h1>What Triton Is, and Why Backends Exist</h1>
+<p class="ch-lede">Triton succeeded because it picked one abstraction — the block — and built a compiler around it. This chapter explains that abstraction, why it makes the compiler's job tractable, and why the compiler is deliberately split into a shared frontend and swappable hardware backends.</p>
+
+<div class="rail">
+  <span class="stage lit">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage lit">TTIR</span><span class="arrow">→</span>
+  <span class="stage lit">TTGIR</span><span class="arrow">→</span>
+  <span class="stage lit">LLIR</span><span class="arrow">→</span>
+  <span class="stage lit">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>Triton kernels are written per <em>block</em> (one program instance owns a tile of data), not per thread — the compiler decides how threads share that tile.</li>
+<li>That single design choice is what creates room for a compiler backend: someone has to map tiles onto real hardware, and that mapping is different on every chip.</li>
+<li>Triton ships with two in-tree backends (NVIDIA, AMD) and a plugin mechanism so anyone can add a third out of tree — that plugin mechanism is what this course teaches.</li>
+</ul>
+</div>
+
+<h2>The block-level programming model</h2>
+<p>In CUDA or HIP you write a program for one <em>thread</em>, and you personally choreograph how thousands of threads cooperate: which thread loads which element, when to synchronize, how to avoid shared-memory bank conflicts. In Triton you write a program for one <em>block</em> (Triton calls it a "program"), and you operate on whole tiles at once:</p>
+
+<pre><code><span class="kw">@triton.jit</span>
+<span class="kw">def</span> <span class="fn">add_kernel</span>(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(<span class="st">0</span>)
+    offs = pid * BLOCK + tl.arange(<span class="st">0</span>, BLOCK)   <span class="cm"># a whole tile of indices</span>
+    mask = offs &lt; n
+    x = tl.load(x_ptr + offs, mask=mask)          <span class="cm"># a whole tile of loads</span>
+    tl.store(out_ptr + offs, x + tl.load(y_ptr + offs, mask=mask), mask=mask)
+</code></pre>
+
+<p>Notice what is <em>absent</em>. There is no <code>threadIdx</code>. There is no <code>__syncthreads()</code>. There is no shared-memory declaration. The kernel says <em>what</em> the block computes; it says nothing about <em>how</em> the hardware's threads divide that work. Every one of those absent decisions still has to be made — by the compiler.</p>
+
+<p>This is the core bargain of Triton: the programmer gives up thread-level control, and in exchange the compiler takes responsibility for the hard parts of GPU performance — memory coalescing, shared-memory staging, bank-conflict avoidance, tensor-core scheduling, and instruction pipelining. On the kernels Triton targets (dense tile-parallel workloads: matmuls, attention, normalization, elementwise fusion), a good compiler can make these decisions about as well as an expert human, and far more consistently.</p>
+
+<h2>Where the hardware enters: the tile-to-silicon mapping</h2>
+<p>Take the tile <code>x</code> above with <code>BLOCK = 1024</code> elements of <code>fp32</code>. Something must decide:</p>
+<ul>
+<li><strong>Distribution.</strong> Which lanes of which warps hold which of the 1024 elements? Contiguous chunks per thread? Round-robin? The answer determines whether the <code>tl.load</code> becomes one wide coalesced memory transaction or a scatter of narrow ones.</li>
+<li><strong>Residency.</strong> Should the tile live in registers, or be staged through shared memory (LDS on AMD)? At what point does register pressure force a spill?</li>
+<li><strong>Instruction selection.</strong> If this were a <code>tl.dot</code>, should it map to NVIDIA tensor-core <code>mma</code> instructions, Hopper's <code>wgmma</code>, Blackwell's <code>tcgen05.mma</code>, AMD's <code>mfma</code>, or a plain FMA loop?</li>
+<li><strong>Scheduling.</strong> Can loads for iteration <em>i+1</em> be issued while iteration <em>i</em> computes — via async copy instructions, double buffering, or warp specialization?</li>
+</ul>
+<p>Every answer is hardware-specific. A warp is 32 lanes on NVIDIA and typically 64 on AMD's CDNA GPUs. Hopper has a hardware DMA engine (TMA) for moving tiles; MI300 instead has buffer load instructions with different addressing tricks. Some accelerators have no warps at all. The block-level program is portable precisely because all of this was left unstated — and a <strong>backend</strong> is the component that states it for one particular chip.</p>
+
+<div class="callout pitfall">
+<span class="co-label">Keep in mind</span>
+<p>"Portable" means the <em>program</em> is portable, not the performance. A Triton kernel tuned for H100 tile sizes will run on MI300 but may want different <code>BLOCK</code> values, and an autotuner re-search. Your backend's job is to make reasonable code out of any legal kernel, and excellent code out of well-shaped ones.</p>
+</div>
+
+<h2>The anatomy of the compiler: shared frontend, pluggable backend</h2>
+<p>Triton's compiler is organized so that everything hardware-neutral is written once and shared, and everything hardware-specific lives behind a small, explicit interface. The pipeline you saw on the course homepage has a precise dividing line:</p>
+
+<div class="figure">
+<div class="stack">
+  <div class="layer"><span>Python AST → TTIR</span><span class="what">shared frontend — you never touch this</span></div>
+  <div class="drop">▼</div>
+  <div class="layer"><span>TTIR optimization</span><span class="what">shared middle-end — you configure it</span></div>
+  <div class="drop">▼ &nbsp;the dividing line</div>
+  <div class="layer hot"><span>TTIR → TTGIR → LLIR → binary</span><span class="what">the backend — you own this</span></div>
+</div>
+<figcaption>The frontend parses Python and produces Triton IR (TTIR). The backend chooses layouts, optimizes, lowers to LLVM IR, and drives a vendor toolchain to a binary. Chapters 2 and 5 make this boundary precise.</figcaption>
+</div>
+
+<p>The <strong>frontend</strong> walks the Python function's AST and emits <em>Triton IR</em> (TTIR) — an MLIR dialect of tensor operations like <code>tt.load</code>, <code>tt.dot</code>, <code>tt.store</code> that mirrors the source program and knows nothing about warps or shared memory. Because it is hardware-neutral, all backends share it verbatim.</p>
+<p>The <strong>backend</strong> is a Python class (plus, usually, a library of MLIR passes in C++) that receives TTIR and is responsible for everything after: assigning layouts, running optimization passes, converting to LLVM IR, and invoking a toolchain to produce the final binary. It comes paired with a <strong>driver</strong>: the runtime half that loads that binary onto the device and launches it. Chapter 5 specifies both interfaces exactly.</p>
+
+<h2>Why a plugin system, not a fork</h2>
+<p>In Triton's early days, supporting new hardware meant forking the whole compiler. Vendors did exactly that, and the forks rotted: Triton's frontend and middle-end move fast, and every upstream change had to be merged by hand into each fork. The plugin architecture is the response. The repository's own <code>third_party/</code> directory holds the NVIDIA and AMD backends as if they were plugins — they are discovered, loaded, and invoked through the same mechanism an external backend uses. The mechanism (an entry in <code>triton/backends/</code>, found by scanning at import time, or injected at build time via the <code>TRITON_PLUGIN_DIRS</code> environment variable) means a third-party backend can live in its own repository, with its own release schedule, and still ride the shared frontend.</p>
+<p>This design gives you three guarantees worth appreciating before you build on them:</p>
+<ul>
+<li><strong>You inherit the language.</strong> Every <code>tl.*</code> feature, the autotuner, the caching system, and the Python runtime work with your backend on day one — you implement compilation and launching, nothing else.</li>
+<li><strong>You inherit the middle-end.</strong> Layout inference, the software pipeliner, coalescing analysis and dozens of other passes are upstream code you can reuse (Chapter 8 catalogs them).</li>
+<li><strong>You inherit the reference implementations.</strong> The NVIDIA and AMD backends are complete, production-quality worked examples of the interface you are about to implement. Most of this course is, one way or another, a guided reading of them.</li>
+</ul>
+
+<div class="callout nvidia">
+<span class="co-label">NVIDIA note</span>
+<p>Being in-tree does not make the NVIDIA backend privileged in the API — it is loaded through the same discovery mechanism. It <em>is</em> privileged in practice: new Triton language features are usually implemented and tested against it first. Expect to trail the frontier slightly; Chapter 10 discusses how to manage that gap.</p>
+</div>
+
+<h2>What "writing a backend" actually involves</h2>
+<p>Concretely, by the end of this course you will know how to produce each of these artifacts:</p>
+<table>
+<thead><tr><th>Artifact</th><th>Role</th><th>Covered in</th></tr></thead>
+<tbody>
+<tr><td><code>backend/compiler.py</code></td><td>Defines the compilation stages: which passes run, in what order, producing your binary</td><td>Ch. 5, 12</td></tr>
+<tr><td><code>backend/driver.py</code></td><td>Loads binaries, allocates, launches kernels, reports device capabilities</td><td>Ch. 9, 12</td></tr>
+<tr><td>MLIR dialect + passes (C++)</td><td>Your hardware-specific ops and the transformations that exploit your silicon</td><td>Ch. 3–4, 12–13</td></tr>
+<tr><td>CMake glue</td><td>Builds your C++ into Triton's Python extension modules</td><td>Ch. 12</td></tr>
+<tr><td>Tests (lit + pytest)</td><td>IR-level and end-to-end correctness, tracked against upstream</td><td>Ch. 14</td></tr>
+</tbody>
+</table>
+<p>None of these pieces is exotic. The difficulty of a Triton backend is not any single component — it is knowing the conventions: which layouts the middle-end expects, which passes assume what, where the seams are. That is what the next nine chapters build up, before Part III assembles the pieces.</p>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li>Triton programs describe what a <em>block</em> computes; the compiler decides how threads, memory, and special-function units realize it.</li>
+<li>Everything hardware-neutral (Python → TTIR, and TTIR-level optimization) is shared; everything after is the backend's job.</li>
+<li>The in-tree NVIDIA and AMD backends use the same plugin interface you will — they are your reference implementations, not special cases.</li>
+</ul>
+</div>

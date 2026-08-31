@@ -1,0 +1,123 @@
+<p class="ch-eyebrow">Part III — Writing Your Plugin · Chapter 13</p>
+<h1>The Optimization Playbook</h1>
+<p class="ch-lede">Your backend runs kernels; now it has to earn its keep. This chapter is a catalog of the optimizations that actually move the needle, ordered by return on investment for a new backend — each with its reference implementation in the tree, the hardware it presupposes, and a porting recipe distilled from how NVIDIA and AMD each built it.</p>
+
+<div class="rail">
+  <span class="stage">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage">TTIR</span><span class="arrow">→</span>
+  <span class="stage lit">TTGIR</span><span class="arrow">→</span>
+  <span class="stage">LLIR</span><span class="arrow">→</span>
+  <span class="stage">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>The first four optimizations — coalescing, conversion elimination, matrix-unit mapping, shared-memory staging — deliver most of the performance and two of them are free if you reuse TritonGPU.</li>
+<li>Pipelining is where the vendors diverge most: NVIDIA uses the shared pipeliner family, AMD wrote its own. Expect to make the same choice.</li>
+<li>Triage before you build: profile, count <code>convert_layout</code> ops, check vectorization widths. The catalog tells you which recipe fixes which symptom.</li>
+</ul>
+</div>
+
+<h2>1. Coalescing and vectorized access</h2>
+<table>
+<thead><tr><th>Reference</th><th>Needs</th><th>Cost to you</th></tr></thead>
+<tbody><tr><td><code>Coalesce.cpp</code> + the AxisInfo analysis (<code>include/triton/Analysis/AxisInfo.h</code>), run as <code>passes.ttgpuir.add_coalesce</code></td><td>Wide memory transactions rewarded by contiguous per-thread access — true on almost everything</td><td><strong>Free</strong> with TritonGPU reuse</td></tr></tbody>
+</table>
+<p>The single highest-value pass in the tree. AxisInfo propagates divisibility and contiguity facts from kernel arguments (fed by the <code>tt.divisibility=16</code> specialization hints the frontend attaches — Chapter 5) down to every pointer tensor; Coalesce then rewrites load/store layouts so each thread touches contiguous, aligned elements, which the LLVM lowering turns into wide vector instructions. If your loads in LLIR are coming out as scalar <code>i32</code> accesses rather than <code>&lt;4 x i32&gt;</code>, this chain is where to look — usually a lost divisibility hint, not a codegen bug. Port cost is zero as long as your default layouts flow through the standard <code>convert_to_ttgpuir</code> entry point; your only job is making sure your <code>parse_attr</code>/specialization hooks keep feeding it facts.</p>
+
+<h2>2. Layout-conversion elimination</h2>
+<table>
+<thead><tr><th>Reference</th><th>Needs</th><th>Cost to you</th></tr></thead>
+<tbody><tr><td><code>RemoveLayoutConversions.cpp</code>, as <code>passes.ttgpuir.add_remove_layout_conversions</code></td><td>Nothing — pure IR hygiene</td><td><strong>Free</strong></td></tr></tbody>
+</table>
+<p>Every <code>ttg.convert_layout</code> that survives to codegen is a round-trip through shared memory plus a barrier. This pass propagates layouts forward and backward through elementwise chains so producers and consumers agree, deleting conversions wholesale. The vendors run it <em>four to five times each</em>, re-invoking it after every pass that introduces new layouts (accelerate-matmul, in-thread transpose, pipelining). Copy that discipline: any pass you write that changes an encoding should be followed by another <code>add_remove_layout_conversions</code>. Diagnostic: grep your TTGIR dump for <code>convert_layout</code> — a healthy matmul kernel has one or two (into the dot operand encodings); ten means layout assignment is fighting itself.</p>
+
+<h2>3. Matrix-unit mapping</h2>
+<table>
+<thead><tr><th>Reference</th><th>Needs</th><th>Cost to you</th></tr></thead>
+<tbody><tr><td>NVIDIA: <code>AccelerateMatmul.cpp</code> + <code>DotOpToLLVM/{MMAv2,MMAv5,WGMMA}.cpp</code>. AMD: <code>AccelerateAMDMatmul.cpp</code> + <code>MfmaGroup.cpp</code>/<code>WmmaGroup.cpp</code></td><td>A matrix engine with a fixed operand-to-lane mapping</td><td>The single biggest piece of backend-specific work</td></tr></tbody>
+</table>
+<p>This is the optimization that justifies your backend's existence — matrix units are typically an order of magnitude over FMA loops. The pattern is identical in both vendors and splits cleanly in two:</p>
+<ul>
+<li><strong>The accelerate pass (TTGIR).</strong> Walk every <code>tt.dot</code>; based on shape, dtype, and arch, choose a matrix-instruction variant and rewrite the result tensor's encoding to your MMA-style layout, wrapping operands in <code>dot_operand</code> encodings. AMD's <code>MfmaGroup.cpp</code>/<code>WmmaGroup.cpp</code> are literally selection tables from (dtype pair, tile shape) to intrinsic, parameterized by user knobs (<code>matrix_instr_nonkdim</code>, <code>kpack</code>) — a shape worth copying, since your hardware will also have a menu of instruction variants and users will want a lever.</li>
+<li><strong>The lowering (LLIR).</strong> A <code>DotOpToLLVM</code>-equivalent pattern that expands one dot on your encoding into the sequence of matrix intrinsics, feeding fragments per lane.</li>
+</ul>
+<p>The recipe: express your matrix unit's operand mapping <em>as a linear layout</em> (Chapter 4) — a GF(2) map from (register, lane, warp) to tensor coordinates. Once it is a linear layout, the shared machinery handles everything around the dot for free: <code>convert_layout</code> into and out of your encoding, swizzled shared-memory staging, and the generic conversion codegen, all of which are written against linear layouts rather than named encodings. This was the explicit answer given when vendors asked how systolic-array layouts fit Triton: make them one more linear layout. Keep the FMA fallback as the else-branch of your accelerate pass forever — shapes below <code>min_dot_size</code> and exotic dtypes will always need it.</p>
+
+<div class="callout nvidia">
+<span class="co-label">NVIDIA lesson</span>
+<p>NVIDIA maintains three generations of dot lowering side by side (MMAv2, WGMMA, MMAv5/tcgen05) selected by capability. Structure your accelerate pass around an arch-indexed table from day one, even with one entry — your second chip generation will arrive sooner than a refactor budget will.</p>
+</div>
+
+<h2>4. Shared-memory staging and swizzling</h2>
+<table>
+<thead><tr><th>Reference</th><th>Needs</th><th>Cost to you</th></tr></thead>
+<tbody><tr><td><code>swizzled_shared</code> encodings, <code>GenericSwizzling.cpp</code>, the Allocation analysis (<code>Allocation.h</code>) and Membar barrier insertion (<code>Membar.h</code>)</td><td>Banked scratchpad memory (shared memory / LDS)</td><td><strong>Mostly free</strong>: implement <code>storeDShared/loadDShared</code> + an allocation pass</td></tr></tbody>
+</table>
+<p>Staging tiles through shared memory decouples the global-memory-friendly load layout from the matrix-unit-friendly compute layout, and swizzling (the <code>vec/perPhase/maxPhase</code> pattern from Chapter 3) makes both sides bank-conflict-free. The heavy analysis is upstream: Allocation computes buffer lifetimes and offsets, Membar inserts the minimal barriers, and <code>GenericSwizzling</code> derives swizzle patterns from linear layouts. Your part is small: report bank count via <code>TargetInfoBase::getSharedMemoryBanks()</code>, emit actual instructions in <code>storeDShared/loadDShared</code>, and run an allocate-shared-memory pass (both vendors wrap the shared utility with a thin arch-parameterized pass — copy that). If your chip has ld/st-matrix-style block transfer instructions, flip <code>supportLdMatrix/supportStMatrix</code> and provide the tile hooks.</p>
+
+<h2>5. Software pipelining</h2>
+<table>
+<thead><tr><th>Reference</th><th>Needs</th><th>Cost to you</th></tr></thead>
+<tbody><tr><td>Shared: <code>Pipeliner/</code> family — <code>AssignLatencies</code>, <code>ScheduleLoops</code>, <code>SoftwarePipeliner</code>, <code>PipelineExpander</code>. AMD's own: <code>ScheduleLoops.cpp</code> + <code>Pipeline.cpp</code> in TritonAMDGPUTransforms</td><td>Any way to overlap memory and compute: async copies, a DMA engine, or just double-buffered registers</td><td>Medium — configuration if the shared pipeliner fits, a rewrite if not</td></tr></tbody>
+</table>
+<p>Pipelining converts a load-then-compute loop into a rotating schedule where iteration <em>i+1</em>'s tiles are in flight while iteration <em>i</em> computes — on memory-bound matmuls it is the difference between 40% and 90% of peak. It is also <strong>the place the two vendors diverge most</strong>. NVIDIA drives the shared three-phase family (<code>assign-latencies</code> → <code>schedule-loops</code> → <code>pipeline</code>); AMD kept the shared skeleton's shape but wrote its own <code>ScheduleLoops</code> and <code>Pipeline</code> passes, because what "issue a load early" means on its memory system differs enough to matter. Read that divergence as the honest signal of where hardware differences stop being parameters and become code.</p>
+<p>Your decision tree: (a) if your chip has an async-copy-like instruction (global-to-scratchpad without touching registers), adopt the shared pipeliner and lower the async ops it emits — this is the NVIDIA Ampere shape; (b) if you have a descriptor-driven DMA engine, pipeline around descriptors — see recipe 6; (c) if you have neither, double-buffer in registers: the shared <code>PipelineExpander</code> is the reusable core (it does the loop rotation mechanics given a schedule) even when you write your own scheduling. Start with <code>num_stages=2</code> and make it an option-dataclass knob like everyone else; autotuners expect to sweep it.</p>
+
+<h2>6. Async data-movement engines</h2>
+<table>
+<thead><tr><th>Reference</th><th>Needs</th><th>Cost to you</th></tr></thead>
+<tbody><tr><td>NVIDIA TMA: <code>OptimizeDescriptorEncoding.cpp</code>, <code>TMALowering.cpp</code>, <code>TMAToLLVM.cpp</code>, plus host-side <code>fill_tma_descriptor_*</code> in the driver. AMD's TDM analogue: <code>TDMUtility.cpp</code>, <code>supports_tdm(arch)</code></td><td>A descriptor-driven DMA/tensor-memory engine</td><td>High — it cuts across compiler, metadata, and driver</td></tr></tbody>
+</table>
+<p>If your chip has a DMA engine that moves whole tiles from a descriptor, the TMA plumbing is your template, and its defining property is that it is a <em>full-stack slice</em>: a TTGIR pass picks descriptor-friendly encodings, a lowering pass emits descriptor-relative ops, the compiler records <code>tensordesc_meta</code> in kernel metadata, and the <em>driver</em> fills hardware descriptors at launch from that metadata (host-side <code>fill_tma_descriptor_tiled/_im2col</code>). Note the graceful degradation both vendors implement: on hardware without the engine, <code>add_rewrite_tensor_descriptor_to_pointer</code> at the TTIR stage rewrites descriptor ops back into plain pointer arithmetic. Give your backend the same escape hatch first, then build the real path — kernels using <code>tl.make_tensor_descriptor</code> will run correctly from day one and get fast later. The shared <code>decompose_descriptor</code>/<code>wrap_handle_tensordesc_impl</code> helpers in <code>backends/driver.py</code> exist so your launcher doesn't reinvent argument marshalling.</p>
+
+<h2>7. Warp and task specialization</h2>
+<table>
+<thead><tr><th>Reference</th><th>Needs</th><th>Cost to you</th></tr></thead>
+<tbody><tr><td>Shared: <code>WarpSpecialization/</code> family (<code>add_warp_specialize</code>). NVIDIA: NVWS dialect (aref abstraction), Hopper <code>add_hopper_warpspec</code>. AMD: <code>warp_pipeline</code>, and <code>BlockPingpong.cpp</code></td><td>Cheap intra-block synchronization primitives and warps to spare</td><td>High — do this last</td></tr></tbody>
+</table>
+<p>Specialization abandons the SIMT fiction that all warps do the same thing: some warps become producers (issuing loads/DMA), others consumers (running matrix ops), coordinated through barriers or token queues — NVIDIA's NVWS dialect abstracts these as <em>arefs</em>, async references with producer/consumer edges that later lower to mbarrier machinery. It is the frontier optimization on Hopper/Blackwell, and the most invasive: it rewrites control flow, changes warp counts mid-function (which is why <code>metadata["num_warps"]</code> is re-read from the module attribute after the pass runs), and interacts with everything downstream.</p>
+<div class="callout amd">
+<span class="co-label">AMD lesson</span>
+<p>AMD's <code>BlockPingpong</code> is the budget version worth copying first: keep all warps identical, but interleave two warp groups' phases so one group's MFMA burst overlaps the other's memory phase. No control-flow surgery, no token machinery — just instruction reordering plus scheduling barriers. If your hardware co-issues memory and compute across warps at all, pingpong-style interleaving captures much of specialization's win for a tenth of the complexity.</p>
+</div>
+
+<h2>8. Backend-specific address modes</h2>
+<table>
+<thead><tr><th>Reference</th><th>Needs</th><th>Cost to you</th></tr></thead>
+<tbody><tr><td>AMD's buffer-ops chain: <code>CanonicalizePointers.cpp</code> → <code>ConvertToBufferOps.cpp</code> → <code>OptimizeBufferOpPtr.cpp</code>, emitted via <code>BufferOpsEmitter.cpp</code></td><td>Any special addressing hardware: base+offset units, hardware bounds-checking, segment registers</td><td>Medium, and a great template</td></tr></tbody>
+</table>
+<p>Study this chain even if you never target AMD, because it demonstrates the <em>complete</em> anatomy of exploiting an addressing feature. AMD's buffer instructions take a base pointer plus a 32-bit offset with hardware out-of-bounds handling — faster addressing and free masking, but only valid if offsets fit 32 bits. The slice: (1) a <em>frontend hint</em> — <code>HIPBackend.get_tensor_specialization</code> marks tensors proven to lie within 2 GB with an <code>"S"</code> attribute that becomes <code>tt.pointer_range=32</code> in the IR; (2) a <em>canonicalization pass</em> rewrites pointer arithmetic into base+offset form; (3) a <em>conversion pass</em> converts eligible loads/stores to buffer ops, consuming both the hint and its own range analysis; (4) an <em>optimization pass</em> cleans up the resulting pointers. Runtime knowledge flows to codegen through a specialization attribute — that is the template. When your hardware has an addressing trick, ask: what runtime fact makes it legal, which hook can attest it, and which pass consumes it.</p>
+
+<h2>9. Instruction-scheduling nudges and occupancy knobs</h2>
+<table>
+<thead><tr><th>Reference</th><th>Needs</th><th>Cost to you</th></tr></thead>
+<tbody><tr><td><code>ReorderInstructions.cpp</code> (shared), AMD's <code>schedule_hint</code>/sched barriers and <code>MoveUpPrologueLoads</code>, occupancy options <code>waves_per_eu</code> (AMD) / <code>maxnreg</code> (NVIDIA)</td><td>Nothing exotic</td><td>Low — mostly plumbing options through</td></tr></tbody>
+</table>
+<p>The long tail: hoisting loads above their consumers so the hardware scheduler sees them early (<code>ReorderInstructions</code>, free), inserting scheduling-barrier intrinsics to stop LLVM's scheduler from undoing your pipelined order (AMD does this around pingpong), and exposing register/occupancy pressure valves as options — AMD forwards <code>waves_per_eu</code> into an LLVM function attribute, NVIDIA stamps <code>maxnreg</code> as a module attribute. The pattern to copy is the plumbing itself: a field on your frozen options dataclass (hashed into the cache key for free), forwarded into a function attribute or pass parameter, reachable per-kernel from <code>@triton.jit</code> call sites and therefore autotunable. Ship these knobs early; they cost little and your performance engineers will find schedules your compiler cannot.</p>
+
+<h2>Triage: which recipe, when</h2>
+<p>Faced with a slow kernel, resist opening the catalog at random. The diagnostic order that works:</p>
+<ol>
+<li><strong>Profile first.</strong> Proton (Chapter 9) tells you whether the kernel is memory-bound, compute-bound, or launch-bound. A memory-bound kernel does not need recipe 3.</li>
+<li><strong>Count <code>convert_layout</code> ops</strong> in the TTGIR dump. More than a couple → recipes 2 and 4: something is defeating layout propagation.</li>
+<li><strong>Check vectorization width in LLIR.</strong> Scalar loads where you expected <code>&lt;8 x half&gt;</code> → recipe 1: divisibility facts are getting lost.</li>
+<li><strong>Matmul far below peak with clean layouts?</strong> Compute-side: recipe 3 if you are still on FMA, recipe 5 if the matrix unit is starving between tiles, recipes 6–7 once a pipelined kernel still stalls on latency.</li>
+</ol>
+
+<div class="callout pitfall">
+<span class="co-label">The standing rule</span>
+<p>Adopt shared passes before writing your own — <strong>every pass you copy is churn you now own</strong>. AMD forked the pipeliner because its hardware genuinely demanded it, and pays for that fork on every upstream refactor. Fork a pass only when you can name the hardware fact the shared version cannot express; "we wanted more control" is how third-party backends drown in merge debt (Chapter 10).</p>
+</div>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li>Recipes 1, 2 and most of 4 are free with TritonGPU reuse — make sure you are actually collecting, before building anything.</li>
+<li>Matrix-unit mapping is your big backend-specific investment: an arch-indexed accelerate pass choosing an encoding (expressed as a linear layout) plus a dot lowering, with FMA as the permanent fallback.</li>
+<li>Pipelining is where vendors legitimately diverge; reuse the shared pipeliner if your async primitives fit it, and keep <code>PipelineExpander</code> even if you don't.</li>
+<li>AMD's buffer-ops chain is the canonical template for exploiting any hardware addressing feature: hint → canonicalize → convert → optimize.</li>
+<li>Triage in order — profile, count conversions, check vector widths — and only then reach for the catalog.</li>
+</ul>
+</div>

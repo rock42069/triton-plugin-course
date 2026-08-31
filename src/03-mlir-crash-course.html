@@ -1,0 +1,138 @@
+<p class="ch-eyebrow">Part I — Fundamentals · Chapter 03</p>
+<h1>Just Enough MLIR</h1>
+<p class="ch-lede">Triton's compiler is built on MLIR, LLVM's framework for building compilers out of reusable pieces. You do not need to be an MLIR expert to write a backend — you need five ideas, used with confidence. This chapter teaches exactly those five, using real Triton IR throughout.</p>
+
+<div class="rail">
+  <span class="stage">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage lit">TTIR</span><span class="arrow">→</span>
+  <span class="stage lit">TTGIR</span><span class="arrow">→</span>
+  <span class="stage lit">LLIR</span><span class="arrow">→</span>
+  <span class="stage">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>MLIR programs are trees of <strong>operations</strong> carrying <strong>types</strong> and <strong>attributes</strong>, grouped into <strong>dialects</strong> — namespaces of related ops.</li>
+<li>Compilation is a sequence of <strong>passes</strong>, each rewriting the IR; lowering between dialects is done with <strong>conversion patterns</strong>.</li>
+<li>Everything Triton does — from parsing your kernel to emitting LLVM IR — is expressible in these five concepts. If you can read the IR dumps, you can debug the compiler.</li>
+</ul>
+</div>
+
+<h2>Why MLIR at all</h2>
+<p>A classical compiler like LLVM has <em>one</em> IR, at one level of abstraction (roughly: portable assembly). That is too low for Triton's needs: by the time a matmul is a soup of loads and FMAs, it is too late to decide "this should be a tensor-core instruction" or "these two loops should be software-pipelined." MLIR's answer is to let a compiler define <em>multiple</em> IRs — called <strong>dialects</strong> — at different levels of abstraction, all coexisting in one file, one infrastructure, one pass framework. Compilation becomes <em>progressive lowering</em>: start high-level, apply optimizations at whatever level they are most natural, and lower step by step.</p>
+<p>Triton is a textbook use of this design. The same function will pass through the <code>tt</code> dialect (tensor ops, no hardware), the <code>ttg</code> dialect (same ops, now annotated with GPU layouts), vendor dialects like <code>nvgpu</code> or <code>amdgpu</code> (hardware-specific ops), and finally the <code>llvm</code> dialect (a mirror of LLVM IR). Your backend will define its own dialect and slot it into this sequence.</p>
+
+<h2>Idea 1: Operations — the universal atom</h2>
+<p>Everything in MLIR is an operation. A function is an op (<code>tt.func</code>) whose body holds other ops. A module is an op. An addition is an op. Every op has the same shape:</p>
+
+<pre><code>%result = "dialect.opname"(%operand1, %operand2) {attribute = value} : (type1, type2) -&gt; type3
+</code></pre>
+
+<p>Here is a real line of Triton IR, from the vector-add kernel of Chapter 1:</p>
+
+<pre><code>%10 = tt.load %8, %9 : tensor&lt;1024x!tt.ptr&lt;f32&gt;&gt;
+</code></pre>
+
+<p>Reading it: the op is <code>tt.load</code> (dialect <code>tt</code>, name <code>load</code>). It takes two SSA values — <code>%8</code>, a tensor of pointers, and <code>%9</code>, the boolean mask — and produces <code>%10</code>. The type annotation says the pointer tensor holds 1024 pointers-to-f32. Values are <em>SSA</em>: each <code>%name</code> is assigned exactly once, so use-def chains are trivial to follow, and "who consumes this load?" is a query the compiler answers constantly.</p>
+<p>Ops nest via <strong>regions</strong> — an op can contain blocks of further ops. That is how structured control flow works: an <code>scf.for</code> loop is a single op whose region is the loop body. This matters for a backend author because passes like the software pipeliner operate on <code>scf.for</code> ops as a unit — a loop is a thing you can analyze and rewrite, not a maze of branches.</p>
+
+<pre><code>%acc = scf.for %i = %c0 to %K step %cBLK iter_args(%a = %zero) -&gt; tensor&lt;128x128xf32&gt; {
+    ...
+    %next = tt.dot %lhs, %rhs, %a : ...      <span class="cm">// body uses and updates the accumulator</span>
+    scf.yield %next : tensor&lt;128x128xf32&gt;
+}
+</code></pre>
+
+<h2>Idea 2: Types and attributes — where Triton hides the interesting bits</h2>
+<p>Every SSA value has a type. Triton's workhorse is the built-in <code>tensor</code> type — <code>tensor&lt;128x64xf16&gt;</code> — plus Triton's own <code>!tt.ptr</code> pointer type. <strong>Attributes</strong> are compile-time constants attached to ops or types: integers, strings, arrays, or dialect-defined structures.</p>
+<p>The single most important fact in this course is that <em>Triton encodes layouts as type attributes.</em> When the backend decides how a tensor's elements are distributed across threads, that decision is written into the tensor's type:</p>
+
+<pre><code>tensor&lt;1024xf32, #blocked&gt;
+  <span class="cm">where</span>
+#blocked = #ttg.blocked&lt;{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [8], order = [0]}&gt;
+</code></pre>
+
+<p>This type says: 1024 floats, each thread holds 4 consecutive elements, 32 threads per warp, 8 warps per block. Because layout lives in the type system, an op whose input and output layouts disagree simply <em>does not type-check</em> — layout bugs become verifier errors instead of wrong answers. Chapter 4 is devoted entirely to these layout attributes.</p>
+
+<div class="callout pitfall">
+<span class="co-label">Keep in mind</span>
+<p>When two ops need the same data in different layouts, the compiler must insert an explicit <code>ttg.convert_layout</code> op — which at runtime may mean shuffling data through shared memory. A large fraction of Triton's middle-end exists to eliminate these conversions. When your backend's kernels are slow, counting <code>convert_layout</code> ops in the IR dump is the first diagnostic.</p>
+</div>
+
+<h2>Idea 3: Dialects — namespaces with a contract</h2>
+<p>A dialect bundles ops, types, and attributes under a prefix, with a verifier that enforces its invariants. The dialects you will encounter, in the order the pipeline visits them:</p>
+
+<table>
+<thead><tr><th>Dialect</th><th>Prefix</th><th>What it expresses</th></tr></thead>
+<tbody>
+<tr><td>Triton</td><td><code>tt</code></td><td>Hardware-neutral tensor ops: <code>tt.load</code>, <code>tt.dot</code>, <code>tt.reduce</code>, <code>tt.func</code></td></tr>
+<tr><td>TritonGPU</td><td><code>ttg</code></td><td>The same computation, with layout attributes and GPU concepts: <code>ttg.convert_layout</code>, <code>ttg.local_alloc</code>, <code>ttg.async_copy_global_to_local</code></td></tr>
+<tr><td>TritonNvidiaGPU / NVGPU</td><td><code>ttng</code>, <code>nvgpu</code></td><td>NVIDIA-specific: TMA descriptors, <code>wgmma</code>/<code>tcgen05</code> ops, mbarriers</td></tr>
+<tr><td>TritonAMDGPU / AMDGPU</td><td><code>amdgpu</code></td><td>AMD-specific: buffer loads, in-thread transposes, scheduling hints</td></tr>
+<tr><td>Structured control flow</td><td><code>scf</code></td><td>Loops and conditionals as single ops with regions</td></tr>
+<tr><td>Arithmetic / math</td><td><code>arith</code>, <code>math</code></td><td>Scalar and elementwise ops: <code>arith.addf</code>, <code>math.exp</code></td></tr>
+<tr><td>LLVM</td><td><code>llvm</code></td><td>One-to-one mirror of LLVM IR; the exit door of MLIR</td></tr>
+</tbody>
+</table>
+
+<p>Two things to internalize. First, dialects <em>mix freely</em>: a single function mid-compilation contains <code>scf.for</code> loops over <code>ttg</code> tensor ops computing with <code>arith</code> scalars. Progressive lowering means replacing ops of one dialect with another <em>within</em> the same function, not translating whole files. Second, your backend will add a row to this table: a dialect for the ops only your hardware has, defined in TableGen (a declarative format that generates the C++ boilerplate) exactly the way <code>amdgpu</code> defines buffer loads.</p>
+
+<h2>Idea 4: Passes — the unit of compiler work</h2>
+<p>A pass walks the IR and rewrites it, leaving the IR valid for the next pass. Triton's entire backend pipeline — the thing you author in <code>compiler.py</code> — is literally a list of passes executed in order. Passes come in two flavors you will write:</p>
+<ul>
+<li><strong>Optimization passes</strong> stay within one dialect and improve the IR: fuse, hoist, pipeline, eliminate conversions. Example: <code>tritongpu-remove-layout-conversions</code> walks the IR propagating layouts so redundant <code>convert_layout</code> ops disappear.</li>
+<li><strong>Conversion passes</strong> translate ops of one dialect into another, usually downward. Example: <code>convert-triton-to-tritongpu</code>, or your future <code>convert-tritongpu-to-mychip</code>.</li>
+</ul>
+<p>The essential debugging skill is watching passes work. Two environment variables give you the whole picture:</p>
+
+<pre><code><span class="cm"># dump the IR at every named stage (ttir, ttgir, llir, ...) to a directory</span>
+TRITON_KERNEL_DUMP=1 TRITON_DUMP_DIR=./dumps python my_kernel.py
+
+<span class="cm"># print the IR before/after every single pass (MLIR's own flag, via Triton)</span>
+MLIR_ENABLE_DUMP=1 python my_kernel.py 2&gt; pipeline.log
+</code></pre>
+
+<p>There is also <code>triton-opt</code>, built alongside the compiler: it runs any subset of passes on a <code>.mlir</code> file from the command line, exactly like LLVM's <code>opt</code>. It is how you develop a pass in isolation and how lit tests (Chapter 14) exercise one.</p>
+
+<pre><code>triton-opt kernel.mlir -tritongpu-coalesce -tritongpu-remove-layout-conversions
+</code></pre>
+
+<h2>Idea 5: Conversion patterns — how lowering is actually written</h2>
+<p>Inside a conversion pass, the work is done by <strong>rewrite patterns</strong>: small classes, each responsible for one source op, that produce the equivalent target ops. The pass framework applies them until no source ops remain. A sketch of the real thing (this is the shape of hundreds of classes in <code>lib/Conversion/TritonGPUToLLVM/</code>):</p>
+
+<pre><code><span class="kw">struct</span> <span class="fn">ReduceOpConversion</span> : <span class="kw">public</span> ConvertOpToLLVMPattern&lt;triton::ReduceOp&gt; {
+  LogicalResult <span class="fn">matchAndRewrite</span>(triton::ReduceOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &amp;rewriter) <span class="kw">const</span> {
+    <span class="cm">// read the layout from the operand type, decide the strategy</span>
+    <span class="cm">// (intra-thread → warp shuffle → shared memory), emit llvm ops</span>
+    rewriter.replaceOp(op, results);
+    <span class="kw">return</span> success();
+  }
+};
+</code></pre>
+
+<p>Two details save you pain later. The <strong>type converter</strong> is a companion object that defines how types lower (a <code>tensor&lt;..., #blocked&gt;</code> becomes a struct of the registers each thread holds); patterns consult it rather than invent types. And patterns are <em>composable across libraries</em>: the shared TritonGPU-to-LLVM library exposes its patterns individually, so a backend can adopt the generic lowering for, say, <code>tt.reduce</code>, while overriding only the ops where its hardware offers something better. This pick-and-choose pattern reuse is precisely how the AMD and NVIDIA backends share most of their lowering code — and how yours will too (Chapter 8).</p>
+
+<h2>Reading an IR dump without fear</h2>
+<p>Here is a fragment of real TTGIR — a tile load from a matmul, after layout assignment. Skim it with the five ideas in mind:</p>
+
+<pre><code>#blocked = #ttg.blocked&lt;{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}&gt;
+#shared  = #ttg.swizzled_shared&lt;{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}&gt;
+
+%a_ptrs = tt.addptr %base, %offsets : tensor&lt;128x64x!tt.ptr&lt;f16&gt;, #blocked&gt;, tensor&lt;128x64xi32, #blocked&gt;
+%a      = tt.load %a_ptrs : tensor&lt;128x64x!tt.ptr&lt;f16&gt;, #blocked&gt;
+%a_shm  = ttg.local_alloc %a : (tensor&lt;128x64xf16, #blocked&gt;) -&gt; !ttg.memdesc&lt;128x64xf16, #shared, #smem&gt;
+</code></pre>
+
+<p>Line by line: two layout attributes are defined and named. Pointer arithmetic and the load happen in a <code>#blocked</code> register layout chosen so the load coalesces. Then the tile is staged into shared memory with a <em>swizzled</em> layout — the swizzle pattern (<code>vec=8, maxPhase=8</code>) exists to avoid bank conflicts when tensor-core ops later read it. Every hardware decision is visible, typed, and greppable. When you can read a dump like this and say <em>why</em> each attribute has the value it does, you know enough MLIR to build a backend. The next chapter gives you that ability for the layouts themselves.</p>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li>MLIR = ops + types/attributes + dialects + passes + conversion patterns. Triton uses nothing exotic beyond these.</li>
+<li>Layouts are attributes inside tensor types — hardware mapping decisions are visible in, and enforced by, the type system.</li>
+<li>Your backend is: one new dialect, a list of passes, and a set of conversion patterns — plus heavy reuse of upstream's.</li>
+<li>Learn the tooling reflexes now: <code>TRITON_KERNEL_DUMP</code>, <code>MLIR_ENABLE_DUMP</code>, and <code>triton-opt</code> on isolated <code>.mlir</code> files.</li>
+</ul>
+</div>

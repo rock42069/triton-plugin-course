@@ -1,0 +1,110 @@
+<p class="ch-eyebrow">Part I — Fundamentals · Chapter 04</p>
+<h1>The TritonGPU Dialect and Layouts</h1>
+<p class="ch-lede">Everything a GPU backend does ultimately answers one question: <em>which thread holds which element of each tensor?</em> TritonGPU's layout attributes are the language for stating the answer, and linear layouts are the algebra for computing with it. This is the chapter to read twice — layouts are where backend authors spend most of their thinking.</p>
+
+<div class="rail">
+  <span class="stage">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage">TTIR</span><span class="arrow">→</span>
+  <span class="stage lit">TTGIR</span><span class="arrow">→</span>
+  <span class="stage">LLIR</span><span class="arrow">→</span>
+  <span class="stage">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>A <strong>distributed layout</strong> maps tensor elements to (register, lane, warp) coordinates; a <strong>shared layout</strong> maps them to shared-memory offsets. Both live inside the tensor type.</li>
+<li>Certain ops <em>demand</em> certain layouts — loads want coalescing-friendly ones, matrix instructions impose their own — and <code>ttg.convert_layout</code> is the explicit, costly bridge when demands disagree.</li>
+<li><strong>Linear layouts</strong> unify all of these as linear maps over GF(2). Your hardware's distribution scheme becomes a linear layout, and most shared lowering code will then just work.</li>
+</ul>
+</div>
+
+<h2>Blocked layouts: the workhorse</h2>
+<p>Start with the layout you will see in every TTGIR dump. A blocked layout distributes a tensor across threads in regular tiles, described by four parameters:</p>
+
+<pre><code>#blocked = #ttg.blocked&lt;{sizePerThread = [1, 4], threadsPerWarp = [2, 16], warpsPerCTA = [2, 2], order = [1, 0]}&gt;
+</code></pre>
+
+<p>Read the parameters per dimension (here 2-D): each thread holds a 1×4 patch of contiguous elements (<code>sizePerThread</code>); a warp arranges its 32 threads as a 2×16 grid of such patches (<code>threadsPerWarp</code>); the block's warps tile 2×2 over that (<code>warpsPerCTA</code>). <code>order = [1, 0]</code> says dimension 1 (columns) is the fastest-varying — the direction in which consecutive threads sit next to each other in memory. Multiply everything out: this layout covers a (1·2·2) × (4·16·2) = 4×128 tile; a larger tensor wraps around it, giving each thread more registers.</p>
+<p>A concrete picture is worth the four parameter lists. Here is a 4×32 corner of a tensor under that layout — each cell names the thread of warp 0 that owns it (<code>t0</code>–<code>t31</code>), and you can see thread 0's four contiguous elements, sixteen threads spanning the row, then the pattern repeating:</p>
+
+<div class="figure">
+<pre style="margin:0"><code>col:      0..3   4..7   8..11  ...  60..63    ← each cell = 4 elements (sizePerThread)
+row 0  |  t0  |  t1  |  t2  | ... |  t15  |   ← threads 0–15: first row of warp 0
+row 1  |  t16 |  t17 |  t18 | ... |  t31  |   ← threads 16–31: second row
+row 2  |  t0  |  t1  |  t2  | ... |  t15  |   ← wraps: same threads, more registers
+row 3  |  t16 |  t17 |  t18 | ... |  t31  |
+</code></pre>
+<figcaption>Warp 0 under <code>#ttg.blocked&lt;{sizePerThread=[1,4], threadsPerWarp=[2,16], warpsPerCTA=[2,2], order=[1,0]}&gt;</code>. Adjacent threads own adjacent 4-element chunks along the fast dimension — so a row-major <code>tt.load</code> in this layout issues wide, perfectly coalesced transactions.</figcaption>
+</div>
+
+<p>That coalescing property is not luck; it is the point. The shared <code>tritongpu-coalesce</code> pass inspects each load's pointer arithmetic (via axis analysis), figures out which dimension is contiguous in memory, and rewrites the load's layout so that <code>order</code>, <code>sizePerThread</code>, and vector width line up with the memory system. When you bring up a new backend, a wrong <code>order</code> here is the classic silent 10× slowdown.</p>
+
+<h2>Shared-memory layouts: swizzling against bank conflicts</h2>
+<p>Distributed layouts describe registers. When a tile is staged through shared memory — for reuse across threads, or to feed matrix units — it gets a <em>shared layout</em> instead:</p>
+
+<pre><code>#shared = #ttg.swizzled_shared&lt;{vec = 8, perPhase = 1, maxPhase = 8, order = [1, 0]}&gt;
+</code></pre>
+
+<p>Shared memory is divided into banks (32 on both in-tree targets — the shared lowering even asks the backend via <code>getSharedMemoryBanks()</code>). If the 32 threads of a warp read addresses that collide on a bank, the hardware serializes them. Matmul access patterns — write rows, read columns — collide catastrophically in a naive row-major buffer. The fix is <em>swizzling</em>: XOR a few bits of the row into the column offset so that each row is rotated differently. <code>vec</code> is the contiguous vector unit (8 elements here, matching vectorized 128-bit accesses), and <code>perPhase</code>/<code>maxPhase</code> control how many rows share a rotation and how many distinct rotations exist. With <code>maxPhase = 8</code>, eight consecutive rows each get a different XOR pattern — and the column-wise reads of a tensor-core operand land on eight different banks instead of one.</p>
+<p>You rarely pick these numbers by hand: the middle-end computes swizzle parameters from the layouts of the ops that write and read the buffer (and the generic machinery lives in <code>lib/Tools/GenericSwizzling.cpp</code>, written against linear layouts). What you must do, as a backend author, is faithfully implement the address math these attributes describe — it sits on the hot path of every <code>ttg.local_load</code> your hardware executes.</p>
+
+<h2>Layouts that instructions impose: dot operands and MMA</h2>
+<p>Blocked layouts are chosen for memory; a third family is dictated by compute. Matrix instructions — NVIDIA's <code>mma</code>/<code>wgmma</code>, AMD's <code>mfma</code>/<code>wmma</code> — are not flexible about data placement. Each hardware generation's instruction expects its operands' fragments in <em>exactly</em> one arrangement across the lanes of a warp. TritonGPU encodes these as vendor-defined encodings: <code>#ttg.nvidia_mma</code>, <code>#ttg.amd_mfma</code>, and friends, with a companion <code>#ttg.dot_op&lt;{opIdx = 0, parent = #mma}&gt;</code> layout describing how the A and B operands of a <code>tt.dot</code> must be arranged to feed a result in the parent MMA layout.</p>
+<p>This is where a backend's <code>accelerate-matmul</code>-style pass earns its keep: the shared pass (or your vendor variant of it — AMD maintains <code>add_accelerate_matmul(arch, matrix_instr_nonkdim, kpack)</code> with its own instruction-selection logic in <code>MfmaGroup.cpp</code>) rewrites each <code>tt.dot</code>'s result type from a blocked layout to the MMA layout your matrix unit wants, choosing the instruction shape along the way. If your hardware has a matrix engine, you will write the equivalent: a new encoding attribute describing its fragment arrangement, and a pass that installs it on profitable dots.</p>
+
+<h2>convert_layout: the price of disagreement</h2>
+<p>Now the tension: the load wants <code>#blocked</code> (coalescing), the dot wants <code>#ttg.dot_op</code> over <code>#mma</code> (the instruction demands it). Same tensor, two masters. The type system forces the disagreement into the open as an explicit op:</p>
+
+<pre><code>%b = ttg.convert_layout %a : tensor&lt;128x64xf16, #blocked&gt; -&gt; tensor&lt;128x64xf16, #ttg.dot_op&lt;{opIdx = 0, parent = #mma}&gt;&gt;
+</code></pre>
+
+<p>A layout conversion is data movement between threads — implemented, in general, by a round-trip through shared memory (write in the source layout, barrier, read in the destination layout), or by register shuffles when the layouts are related enough. It costs real time, so the middle-end works hard to minimize it. The mental model:</p>
+<ul>
+<li><strong>Anchor ops</strong> have strong layout preferences: loads and stores anchor to coalescing-friendly blocked layouts; dots anchor to MMA layouts.</li>
+<li>Everything between anchors — elementwise arithmetic, broadcasts, most reductions — is layout-agnostic: it computes the same result in any layout.</li>
+<li>The shared pass <code>tritongpu-remove-layout-conversions</code> propagates anchor layouts <em>through</em> the agnostic region in both directions, rematerializing cheap ops in a different layout where that erases a conversion. It runs several times in both in-tree pipelines because each major rewrite (coalescing, matmul acceleration) creates new disagreements worth cleaning up.</li>
+</ul>
+
+<div class="callout">
+<span class="co-label">Diagnostic habit</span>
+<p>When a kernel underperforms on your backend, dump the final TTGIR and count <code>ttg.convert_layout</code> ops, noting which go through shared memory. One conversion feeding a hot loop usually explains more than anything you will find in the assembly.</p>
+</div>
+
+<h2>Linear layouts: one algebra to rule them</h2>
+<p>The named encodings above evolved separately, and for years every pass that touched two layout families needed bespoke case analysis — <em>n</em> layout kinds, <em>n²</em> interactions. Linear layouts, adopted across the codebase (and written up in <a href="https://arxiv.org/abs/2505.23819">arXiv:2505.23819</a>), collapse the zoo into one mathematical object: a <strong>linear map over GF(2)</strong> — the field with elements {0, 1} where addition is XOR — from hardware coordinates to tensor coordinates.</p>
+<p>The idea is less exotic than it sounds. Every hardware index is a bit-vector: register index, lane within warp, warp within block, block. Every tensor coordinate is a bit-vector too. All the layouts we have met — blocked tiling, swizzled shared memory (an XOR by construction!), MMA fragment arrangements — turn out to be expressible as <em>linear</em> functions of those bits: each output bit is an XOR of some input bits. So a layout is just a binary matrix, and layout questions become linear algebra:</p>
+<ul>
+<li>Composing "registers → tensor coords" with the inverse of another layout's map answers <em>exactly</em> which shuffles a <code>convert_layout</code> needs — generically, for any pair of layouts.</li>
+<li>Whether a conversion can avoid shared memory is a rank/structure question on the matrix.</li>
+<li>Optimal swizzle patterns can be <em>solved for</em> rather than table-driven (<code>GenericSwizzling.cpp</code>).</li>
+</ul>
+<p>Concretely, in the codebase: <code>include/triton/Tools/LinearLayout.h</code> defines the object over named input dims (<code>register</code>, <code>lane</code>, <code>warp</code>, <code>block</code>) and output dims; <code>LinearLayoutConversions.h</code> in the TritonGPU dialect converts every named encoding into its linear layout via <code>toLinearLayout(...)</code>; and the shared lowering library — <code>ConvertLayoutOpToLLVM</code>, the memory op patterns, the swizzling machinery — is written against linear layouts, not against the named attributes. There is even a CLI tool, <code>triton-tensor-layout</code>, that prints the element-to-thread table for any encoding string — the fastest way to check your reading of an attribute against reality.</p>
+
+<div class="callout nvidia">
+<span class="co-label">Vendor guidance</span>
+<p>When Intel asked upstream (January 2026 community meetup) how systolic-array-style operand layouts should coexist with MMA encodings, the answer was: express them as additional linear layouts. That is the sanctioned extension path for any backend — including yours.</p>
+</div>
+
+<h2>What this means for your backend</h2>
+<p>Bring it back to the design decision you will actually face. Your hardware distributes work across some hierarchy — lanes, SIMD units, cores, whatever the vendor manual calls them. To plug into TritonGPU you map that hierarchy onto the (register, lane, warp, block) input dims and then:</p>
+<ul>
+<li><strong>Definitely</strong>: implement <code>toLinearLayout</code> for whatever encodings your tensors carry. Once a layout is a linear layout, the shared conversion, reduction, and memory-access code paths can handle your tensors without vendor-specific patterns.</li>
+<li><strong>Possibly</strong>: define a new encoding attribute — only if your compute instructions impose a fragment arrangement no existing encoding describes (the systolic-array case). A new attribute is TableGen plus a <code>toLinearLayout</code> implementation plus verifier logic; it is not a fork of the layout system.</li>
+<li><strong>Rarely</strong>: write custom lowering for <code>convert_layout</code>. The generic shared-memory path works for any pair of linear layouts; specialize only where your hardware has a faster primitive (a shuffle network, a transpose engine).</li>
+</ul>
+
+<div class="callout pitfall">
+<span class="co-label">Keep in mind</span>
+<p>Layout internals are among the most actively churned parts of upstream Triton — the linear-layout migration itself reshaped TritonGPU, and encoding attributes gain and lose parameters between releases. Depend on the <em>linear-layout API</em> (<code>toLinearLayout</code>, the composition/inversion utilities) rather than pattern-matching named encodings and their fields. Backends that reached into encoding internals broke on every upgrade; backends written against the algebra mostly kept compiling.</p>
+</div>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li>Distributed layouts (<code>#ttg.blocked</code>, MMA, dot-operand) map elements to registers/lanes/warps; shared layouts (<code>#ttg.swizzled_shared</code>) map them to swizzled shared-memory offsets.</li>
+<li>Loads and dots are anchors with conflicting preferences; <code>ttg.convert_layout</code> makes the conflict explicit, and <code>remove-layout-conversions</code> minimizes it.</li>
+<li>Every layout is a linear map over GF(2); the shared lowering code is written against that algebra, and <code>triton-tensor-layout</code> lets you inspect any of it.</li>
+<li>Your backend's layout work: <code>toLinearLayout</code> for your encodings, a new encoding attribute only if your matrix unit demands one, custom conversion lowering only where your hardware beats the generic path.</li>
+</ul>
+</div>

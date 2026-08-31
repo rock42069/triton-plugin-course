@@ -1,0 +1,101 @@
+<p class="ch-eyebrow">Part II — Things to Keep in Mind · Chapter 10</p>
+<h1>Living with Upstream</h1>
+<p class="ch-lede">Writing a backend is a project; keeping one alive is a subscription. Triton's main branch moves at the pace of OpenAI's internal needs, and every out-of-tree backend pays a recurring tax to stay compatible. This chapter is about the size of that tax, with receipts — and the strategies real projects use to keep it affordable.</p>
+
+<div class="rail">
+  <span class="stage">@triton.jit</span><span class="arrow">→</span>
+  <span class="stage">TTIR</span><span class="arrow">→</span>
+  <span class="stage">TTGIR</span><span class="arrow">→</span>
+  <span class="stage">LLIR</span><span class="arrow">→</span>
+  <span class="stage">binary</span>
+</div>
+
+<div class="callout">
+<span class="co-label">Overview</span>
+<ul>
+<li>Upstream's own position, stated plainly at community meetups: priorities follow OpenAI's use cases, external backends are tested nightly but never gate releases, and nobody upstream is obligated to fix your fork.</li>
+<li>The recurring costs come in three currencies: Triton API churn, the LLVM pin, and layout-infrastructure churn.</li>
+<li>Every surviving project converges on the same defenses: pin everything, run a two-lane CI, keep your code shaped like <code>third_party/&lt;name&gt;</code>, and upstream aggressively.</li>
+</ul>
+</div>
+
+<h2>The social contract, stated honestly</h2>
+<p>Before the engineering, understand the governance. The January 2026 Triton community meetup notes put it without varnish: open-source Triton's priorities are aligned with OpenAI's internal use cases; developers of new backends are expected to <em>fork and maintain</em> until (and unless) their work is accepted upstream — described in the same notes as a "large burden to keep in sync with head" — and upstream is not obligated to fix breakages to your fork. The testing policy, on the books since the July 2023 meetup, matches: correctness and performance of external backends are tested nightly, but regressions in them <em>do not prevent wheels from being built</em>.</p>
+<p>None of this is hostility — it is a small core team protecting its velocity. But it means the compatibility burden sits entirely on your side of the table, by design. Plan for it the way you plan for on-call: a standing cost, not an incident.</p>
+
+<h2>Tax #1: Triton API churn</h2>
+<p>The interfaces you build against — pass entry points, dialect ops, metadata keys, the <code>BaseBackend</code> surface itself — evolve continuously, and the evidence of what it costs to keep up is public:</p>
+<ul>
+<li><strong>Intel</strong> runs its out-of-tree XPU backend as a full fork with the backend confined to <code>third_party/intel/</code>. Keeping that fork current is a standing, resourced workstream: epics like <a href="https://github.com/intel/intel-xpu-backend-for-triton/issues/5872">"[Triton 3.7] Merge OpenAI Triton commits"</a>, PRs labeled <code>upstream: rebase</code>, and a repository history north of <strong>12,000 commits</strong>. That is what a fully-resourced solo fork looks like.</li>
+<li><strong>triton-shared</strong>, which pins Triton to a hash, still accumulated recurring maintenance commits of the form "Fixes in BufferizableOpInterface due to an llvm update in triton main" — even a pinned project pays when it bumps the pin.</li>
+<li><strong>Deprecations land on you, not with you.</strong> The Triton 3.7 release notes explicitly flag migrations required of out-of-tree consumers — for example Proton's <code>GlobalScratchAllocOp</code> being replaced by TritonGPU's. Multiply that by every release.</li>
+</ul>
+<p>The lesson is not "don't build" — it is "budget". Upstream-merge work is a permanent line item. Intel batches it per upstream release with a tracking epic; that cadence (one deliberate, labeled merge per release, rather than continuous cherry-picking or multi-release lag) is the pattern to copy.</p>
+
+<h2>Tax #2: the LLVM pin</h2>
+<p>Triton does not track an LLVM release; it pins a specific LLVM commit by hash (see <code>cmake/llvm-hash.txt</code> in the tree) and bumps that pin frequently. This creates a two-level chase for you: when Triton bumps its pin, you inherit both Triton's changes <em>and</em> whatever MLIR API churn happened between the two LLVM commits — pass APIs, op builders, bufferization interfaces, all of it. Intel's answer is heavyweight: they maintain their own LLVM fork (needed anyway for SPIR-V/GenX). Huawei's triton-ascend patches its own LLVM too. Most projects simply absorb the churn at each pin bump.</p>
+
+<div class="callout pitfall">
+<span class="co-label">Pitfall: two LLVMs, one process</span>
+<p>The sharpest edge, raised at the July 2026 meetup in the context of runtime-loaded plugins: MLIR's static registries and TypeIDs must have <em>exactly one definition per process</em>. If your plugin's shared library carries its own copy of LLVM/MLIR while <code>libtriton.so</code> carries another, you get symbol clashes and TypeID mismatches that manifest as baffling crashes, not clean errors. Build your native code against the <em>exact same</em> LLVM commit as the Triton you target — same hash, same build flags — and never statically link a second copy.</p>
+</div>
+
+<h2>Tax #3: layout churn</h2>
+<p>Chapter 4 introduced linear layouts as TritonGPU's unifying layout algebra. That unification was itself a migration — the linear-layouts work reshaped TritonGPU's internals, and every backend that had reached into the old named-encoding internals paid for it. The durable advice, which came up directly in a meetup exchange between Intel and Meta about fitting systolic-array layouts into the model: express your hardware's distributions as <em>additional linear layouts</em> and write your code against the <code>LinearLayout</code> abstraction, not against the internal structure of encoding attributes. Backends that reuse TritonGPU inherit this churn as the price of inheriting the optimizer; backends that exit to Linalg (Chapter 11) dodge it — and give up the optimizer in the same stroke.</p>
+
+<h2>Survival strategies</h2>
+<p>Every long-lived project converges on some subset of the following. Adopt them from day one; retrofitting is harder.</p>
+
+<h3>Pin everything, in one visible place</h3>
+<p>triton-shared's pattern is the canonical one: the plugin repo contains Triton as a git submodule, and a single file — <code>triton-hash.txt</code> — records the exact upstream commit the project is built and tested against. Builders check out precisely that hash. The pin turns "does my backend work with Triton?" from a moving target into a fact, and it makes the upgrade a deliberate, reviewable event: bump the file, fix what breaks, land it as one PR. Pair it with a calendar — a scheduled bump ritual (per upstream release, or monthly) — so the gap never grows so large that catching up becomes a rewrite.</p>
+
+<h3>Run a two-lane CI</h3>
+<pre><code><span class="cm"># lane 1 — the contract: pinned upstream, must pass, gates every PR</span>
+triton @ $(cat triton-hash.txt)  +  your-backend @ PR   → required
+
+<span class="cm"># lane 2 — the radar: upstream main, allowed to fail, runs nightly</span>
+triton @ main                    +  your-backend @ main → informational
+</code></pre>
+<p>Lane 1 is your users' guarantee. Lane 2 is your early-warning system: when upstream renames a pass or changes a metadata key, you find out from a red nightly job instead of during a painful pin bump three months later. This mirrors upstream's own arrangement in reverse — they test external backends nightly without gating; you test their main nightly without gating. FlagTree, which carries roughly fifteen vendor backends in one repository, extends the idea with per-vendor CI runners.</p>
+
+<h3>Version-pinned branches when you can't keep up</h3>
+<p>Not every backend can afford continuous tracking, and FlagTree demonstrates the honest fallback: its main branch rides Triton 3.6 for the actively-maintained backends, while separate protected branches pin slower-moving ones — Ascend on 3.5, Cambricon on 3.2, ARM China on 3.3. A pinned branch is a truthful statement ("this backend works with Triton 3.5") that keeps users unblocked. What kills projects is not lagging; it is lagging while claiming to track main.</p>
+
+<h3>Cache-key hygiene for anything custom</h3>
+<p>Triton's compilation cache keys on the source, the backend hash, and the options (Chapter 2). If you modify pipelines through the runtime hook <code>knobs.runtime.add_stages_inspection_hook</code>, the hook must return a <code>(key, hash)</code> pair that feeds the cache key — the worked examples in <code>examples/plugins/README.md</code> are explicit about this. The failure mode of getting it wrong is the worst kind: stale binaries served from cache after you changed the pipeline, i.e. wrong code with no error. The same discipline applies to your own <code>BaseBackend.hash()</code>: fold in your toolchain version and anything else that changes generated code.</p>
+
+<h3>Stay shaped like <code>third_party/&lt;name&gt;</code></h3>
+<p>Intel (fork), triton-cpu (clone), and triton-shared (plugin) all keep their code in the same shape upstream uses: <code>backend/compiler.py</code> and <code>backend/driver.py</code>, dialects under <code>include/</code> + <code>lib/</code>, one pybind translation unit. This is not aesthetics. Projects migrate between integration modes — plugin to fork when they need to patch core, fork back toward plugin as the extension APIs mature (Triton 3.7's runtime plugin interface, the <code>triton.backends</code> entry points) — and the migration is cheap only if your tree already mirrors the in-tree layout. It is also the shape upstreaming requires, which brings us to the last strategy.</p>
+
+<h3>Upstream aggressively</h3>
+<p>Code that lands upstream is code you never merge again — someone else now keeps it green. The community now maintains a dedicated proving ground for this: <a href="https://github.com/triton-lang/triton-ext">triton-lang/triton-ext</a>, a repo of out-of-tree extensions (passes, dialects, backends) shipped as wheels against Triton ≥ 3.7. Intel has used it exactly as intended, landing three target-independent TTIR passes (hoisting layout conversions, fusing reshapes, removing boundary checks) there as a staging area for upstreaming. And attend the community meetups — the notes quoted throughout this chapter are where interface changes are announced, debated, and occasionally reversed; vendors who show up ("you shouldn't need to fork to support a new backend" was argued there, and the 3.7 plugin interface is the result) get their constraints designed for.</p>
+
+<div class="callout pitfall">
+<span class="co-label">Pitfall: the pip-wheel trap</span>
+<p>The entry-point mechanism (Chapter 5) lets your backend ship as an independent pip wheel — but a wheel that contains native code is bound to the ABI of the specific Triton it was built against: same LLVM pin, same <code>libtriton.so</code> symbols, same metadata conventions. A wheel advertised as "works with Triton" will break on the next minor release. The honest unit of distribution is "backend wheel <em>X</em> built against pinned Triton <em>X.Y</em>", with your CI producing a new wheel per supported Triton release.</p>
+</div>
+
+<h2>What it costs: a sober look</h2>
+<p>Strategy choices are really staffing choices. The public record gives rough calibration points:</p>
+
+<table>
+<thead><tr><th>Strategy</th><th>Exemplar</th><th>Observed cost</th><th>What you get</th></tr></thead>
+<tbody>
+<tr><td>Full fork, continuous merge</td><td>Intel XPU</td><td>12k+ commits; standing per-release merge epics; own LLVM fork — a resourced team's full-time concern</td><td>Day-one access to every upstream feature; deep integration (e.g. PyTorch Inductor test suites in CI)</td></tr>
+<tr><td>Plugin + submodule pin</td><td>triton-shared, Cambricon</td><td>Small-team viable; cost concentrates in periodic pin bumps</td><td>Stability between bumps; lag behind upstream features; risk if the sponsor loses interest (triton-shared went unmaintained until Meta's MTIA team picked it up)</td></tr>
+<tr><td>Pooled multi-vendor repo</td><td>FlagTree (~15 vendors)</td><td>Shared maintenance amortized across vendors; per-vendor CI runners</td><td>Survivability without a large solo team; slower base version (3.6 and pinned branches below)</td></tr>
+</tbody>
+</table>
+
+<p>The triton-shared story deserves its moment as a warning label: a well-engineered middle layer, backed by Microsoft, whose README now reads "no longer maintained... remains available for reference" — rescued only because a large consumer (Meta's MTIA team) needed it to live. Infrastructure without an anchor consumer decays regardless of code quality. Before you commit to a maintenance strategy, know who needs your backend badly enough to fund the subscription.</p>
+
+<div class="checkpoint">
+<h3>Checkpoint</h3>
+<ul>
+<li>Upstream's contract is explicit: external backends are tested nightly but never gate releases, and keeping up is your job. Budget it as a standing cost.</li>
+<li>The three recurring taxes: Triton API churn, LLVM pin-chasing (never let two LLVM copies into one process), and layout-infrastructure churn (code against <code>LinearLayout</code>, not encoding internals).</li>
+<li>Defenses that work: a <code>triton-hash.txt</code>-style pin with a scheduled bump ritual, two-lane CI (pinned = required, main = radar), version-pinned branches when tracking is unaffordable, and strict cache-key hygiene for custom stages.</li>
+<li>Keep your tree shaped like <code>third_party/&lt;name&gt;</code> so you can move between plugin and fork, and upstream aggressively — triton-ext exists precisely to stage that.</li>
+<li>Distribution honesty: a native-code backend wheel is valid for exactly one pinned Triton release.</li>
+</ul>
+</div>
