@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Slides · Writing a Third-Party Triton Backend</title>
+<meta name="description" content="Slide-deck summary of the Triton third-party backend course.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Source+Serif+4:ital,opsz,wght@0,8..60,400..700;1,8..60,400..700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root {
+  --bg: #0d1319; --panel: #141c24; --ink: #e5ebf0; --ink-soft: #a9b6c1; --ink-faint: #64707c;
+  --line: #263039; --teal: #4fb8c1; --teal-deep: #7fd4dc; --teal-wash: #14333a;
+  --nv: #8fc74a; --amd: #f07f78; --gold: #d9a84e;
+  --font-d: "Bricolage Grotesque", sans-serif; --font-b: "Source Serif 4", Georgia, serif;
+  --font-m: "IBM Plex Mono", monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); font-family: var(--font-b); }
+.deck { height: 100%; position: relative; overflow: hidden; }
+.slide {
+  position: absolute; inset: 0; display: none; flex-direction: column; justify-content: center;
+  padding: 4.5rem clamp(2rem, 9vw, 9rem); overflow-y: auto;
+}
+.slide.active { display: flex; }
+.eyebrow { font-family: var(--font-m); font-size: 0.72rem; letter-spacing: 0.16em; text-transform: uppercase; color: var(--teal); margin: 0 0 1rem; }
+h1 { font-family: var(--font-d); font-size: clamp(2.2rem, 5.5vw, 4rem); font-weight: 750; letter-spacing: -0.03em; line-height: 1.06; margin: 0 0 1.2rem; }
+h2 { font-family: var(--font-d); font-size: clamp(1.6rem, 3.4vw, 2.4rem); font-weight: 700; letter-spacing: -0.025em; line-height: 1.1; margin: 0 0 1.4rem; }
+.lede { font-size: clamp(1.05rem, 1.7vw, 1.3rem); color: var(--ink-soft); max-width: 62ch; line-height: 1.6; margin: 0; }
+ul.ov { margin: 0; padding: 0; list-style: none; max-width: 72ch; }
+ul.ov li { position: relative; padding-left: 1.5rem; margin-bottom: 0.85rem; font-size: clamp(0.98rem, 1.55vw, 1.18rem); line-height: 1.55; color: var(--ink); }
+ul.ov li::before { content: "▸"; position: absolute; left: 0; color: var(--teal); }
+ul.ov li strong { color: var(--teal-deep); font-weight: 650; }
+code { font-family: var(--font-m); font-size: 0.85em; background: var(--teal-wash); color: var(--teal-deep); padding: 0.08em 0.32em; border-radius: 4px; }
+.mind {
+  margin-top: 1.6rem; max-width: 72ch; border-left: 3px solid var(--gold);
+  background: rgba(217,168,78,0.08); border-radius: 0 10px 10px 0; padding: 0.85rem 1.15rem;
+  font-size: clamp(0.92rem, 1.4vw, 1.05rem); line-height: 1.55; color: var(--ink-soft);
+}
+.mind b { display: block; font-family: var(--font-m); font-size: 0.68rem; letter-spacing: 0.14em; text-transform: uppercase; color: var(--gold); margin-bottom: 0.3rem; font-weight: 600; }
+.dirs {
+  margin-top: 1.8rem; font-family: var(--font-m); font-size: clamp(0.68rem, 1.1vw, 0.8rem);
+  color: var(--ink-faint); border-top: 1px solid var(--line); padding-top: 0.8rem; max-width: 78ch; line-height: 1.9;
+}
+.dirs .d { color: var(--teal); }
+.pipe { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; font-family: var(--font-m); font-size: clamp(0.75rem, 1.4vw, 1rem); margin: 1.8rem 0; }
+.pipe .st { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 0.5rem 0.9rem; }
+.pipe .st.hot { border-color: var(--teal); background: var(--teal-wash); color: var(--teal-deep); }
+.pipe .ar { color: var(--ink-faint); }
+table.map { border-collapse: collapse; font-size: clamp(0.72rem, 1.25vw, 0.92rem); max-width: 100%; }
+table.map td { padding: 0.42rem 1.2rem 0.42rem 0; border-bottom: 1px solid var(--line); vertical-align: baseline; }
+table.map td:first-child { font-family: var(--font-m); color: var(--teal-deep); white-space: nowrap; }
+table.map td:last-child { color: var(--ink-soft); font-family: var(--font-b); }
+.parts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.2rem; max-width: 70rem; }
+.parts .p { border: 1px solid var(--line); background: var(--panel); border-radius: 12px; padding: 1.2rem 1.3rem; }
+.parts .p h3 { font-family: var(--font-d); font-size: 1.05rem; margin: 0 0 0.5rem; color: var(--teal-deep); letter-spacing: -0.01em; }
+.parts .p ul { margin: 0; padding-left: 1rem; font-size: 0.88rem; color: var(--ink-soft); line-height: 1.6; font-family: var(--font-d); }
+.hud {
+  position: fixed; bottom: 1.1rem; right: 1.4rem; z-index: 10; display: flex; gap: 0.6rem; align-items: center;
+  font-family: var(--font-m); font-size: 0.72rem; color: var(--ink-faint);
+}
+.hud button { background: var(--panel); border: 1px solid var(--line); color: var(--ink-soft); border-radius: 7px; padding: 0.35rem 0.7rem; font: inherit; cursor: pointer; }
+.hud button:hover { border-color: var(--teal); color: var(--ink); }
+.brand-foot { position: fixed; bottom: 1.1rem; left: 1.4rem; font-family: var(--font-m); font-size: 0.68rem; color: var(--ink-faint); }
+.brand-foot a { color: var(--ink-faint); }
+.progress { position: fixed; top: 0; left: 0; height: 3px; background: var(--teal); transition: width 0.25s ease; z-index: 10; }
+:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .progress { transition: none; } }
+@media print {
+  .deck { overflow: visible; height: auto; }
+  .slide { display: flex !important; position: static; page-break-after: always; height: 100vh; }
+  .hud, .progress, .brand-foot { display: none; }
+}
+@media (max-width: 700px) { .parts { grid-template-columns: 1fr; } .slide { justify-content: flex-start; padding-top: 3rem; } }
+</style>
+</head>
+<body>
+<div class="progress" id="bar"></div>
+<div class="deck" id="deck">
+
+<!-- 1 · title -->
+<section class="slide">
+  <p class="eyebrow">Ψ &nbsp;A course summary · 18 slides</p>
+  <h1>Writing a Third-Party<br>Triton Backend</h1>
+  <p class="lede">The whole course in one pass: the overview of each chapter, the thing to keep in mind, and the directories that matter. Full course: <code>rock42069.github.io/triton-plugin-course</code></p>
+  <div class="pipe">
+    <span class="st">@triton.jit</span><span class="ar">→</span><span class="st">TTIR</span><span class="ar">→</span><span class="st hot">TTGIR</span><span class="ar">→</span><span class="st">LLIR</span><span class="ar">→</span><span class="st">binary</span>
+  </div>
+</section>
+
+<!-- 2 · course map -->
+<section class="slide">
+  <p class="eyebrow">The map</p>
+  <h2>Three parts, fourteen chapters</h2>
+  <div class="parts">
+    <div class="p"><h3>I · Fundamentals</h3><ul>
+      <li>01 Why backends exist</li><li>02 The compilation journey</li><li>03 Just enough MLIR</li><li>04 TritonGPU &amp; layouts</li><li>05 The backend contract</li></ul></div>
+    <div class="p"><h3>II · Keep in mind</h3><ul>
+      <li>06 Inside the NVIDIA backend</li><li>07 Inside the AMD backend</li><li>08 Shared infrastructure</li><li>09 Drivers &amp; launchers</li><li>10 Living with upstream</li></ul></div>
+    <div class="p"><h3>III · Your plugin</h3><ul>
+      <li>11 Ecosystem tour</li><li>12 Scaffold, step by step</li><li>13 Optimization playbook</li><li>14 Testing &amp; shipping</li></ul></div>
+  </div>
+</section>
+
+<!-- 3 · important dirs -->
+<section class="slide">
+  <p class="eyebrow">Orientation</p>
+  <h2>The directories that matter</h2>
+  <table class="map">
+    <tr><td>python/triton/backends/</td><td>the plugin contract: <code>__init__.py</code> discovery, <code>compiler.py</code> (BaseBackend), <code>driver.py</code> (DriverBase)</td></tr>
+    <tr><td>python/triton/compiler/compiler.py</td><td>the orchestrator — <code>compile()</code>, cache key, stage loop, CompiledKernel</td></tr>
+    <tr><td>lib/Dialect/TritonGPU/Transforms/</td><td>the shared optimizer: coalesce, accelerate-matmul, pipeliner, warp specialization</td></tr>
+    <tr><td>lib/Conversion/TritonGPUToLLVM/</td><td>the reusable lowering patterns — extension point: <code>TargetInfoBase.h</code></td></tr>
+    <tr><td>include/triton/Tools/LinearLayout.h</td><td>the layout algebra every backend should code against</td></tr>
+    <tr><td>third_party/nvidia/ · third_party/amd/</td><td>the two reference implementations — your best documentation</td></tr>
+    <tr><td>python/src/passes.cc</td><td>the Python surface your <code>compiler.py</code> composes (<code>passes.ttir/ttgpuir/…</code>)</td></tr>
+    <tr><td>bin/RegisterTritonDialects.h</td><td>where <code>triton-opt</code> learns about dialects — your two-line entry for lit tests</td></tr>
+    <tr><td>examples/plugins/ · docs/meetups/</td><td>the runtime-extension worked examples, and the community's institutional memory</td></tr>
+  </table>
+</section>
+
+<!-- 4 · ch1 -->
+<section class="slide">
+  <p class="eyebrow">Part I · Chapter 01</p>
+  <h2>What Triton Is, and Why Backends Exist</h2>
+  <ul class="ov">
+    <li>Kernels are written per <strong>block</strong>, not per thread — the compiler decides how threads share each tile.</li>
+    <li>That one abstraction creates the backend's job: mapping tiles onto real silicon, differently on every chip.</li>
+    <li>NVIDIA and AMD ship in-tree <em>through the same plugin mechanism you will use</em> — they are reference implementations, not special cases.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>The <em>program</em> is portable, not the performance. Your backend must make reasonable code from any legal kernel, and excellent code from well-shaped ones.</div>
+  <p class="dirs"><span class="d">dirs:</span> third_party/nvidia · third_party/amd — read them like textbooks</p>
+</section>
+
+<!-- 5 · ch2 -->
+<section class="slide">
+  <p class="eyebrow">Part I · Chapter 02</p>
+  <h2>The Compilation Journey</h2>
+  <ul class="ov">
+    <li>One function orchestrates everything: <code>triton.compile()</code> — pick a backend, compute a cache key, run the backend's <strong>stages</strong> in order.</li>
+    <li>Stages communicate through a shared mutable <strong>metadata dict</strong> — the side channel that carries facts (shared-mem size, kernel name) to the launcher.</li>
+    <li>Everything is observable: every stage's IR is dumped (<code>TRITON_KERNEL_DUMP</code>) and overridable — and <code>IRSource</code> lets you feed a <code>.ttgir</code> directly, skipping earlier stages.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>Everything that affects codegen must feed the cache key (toolchain → <code>backend.hash()</code>, flags → options); everything written to metadata must be JSON-serializable and sufficient to launch without recompiling.</div>
+  <p class="dirs"><span class="d">dirs:</span> python/triton/compiler/compiler.py · python/triton/runtime/cache.py</p>
+</section>
+
+<!-- 6 · ch3 -->
+<section class="slide">
+  <p class="eyebrow">Part I · Chapter 03</p>
+  <h2>Just Enough MLIR</h2>
+  <ul class="ov">
+    <li>Five ideas: <strong>ops</strong> carrying <strong>types/attributes</strong>, grouped into <strong>dialects</strong>, rewritten by <strong>passes</strong>, lowered via <strong>conversion patterns</strong>.</li>
+    <li>Triton encodes layouts <em>inside tensor types</em> — hardware decisions are visible, greppable, and enforced by the verifier.</li>
+    <li>Learn the tooling reflexes: <code>TRITON_KERNEL_DUMP</code>, <code>MLIR_ENABLE_DUMP</code>, and <code>triton-opt</code> on isolated <code>.mlir</code> files.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>When kernels are slow, count <code>ttg.convert_layout</code> ops in the dump first — each one may mean a round-trip through shared memory.</div>
+  <p class="dirs"><span class="d">dirs:</span> bin/triton-opt · test/TritonGPU/*.mlir — real IR to practice reading</p>
+</section>
+
+<!-- 7 · ch4 -->
+<section class="slide">
+  <p class="eyebrow">Part I · Chapter 04</p>
+  <h2>The TritonGPU Dialect and Layouts</h2>
+  <ul class="ov">
+    <li>Distributed layouts map elements → (register, lane, warp); shared layouts map them → swizzled memory offsets. Both live in the type.</li>
+    <li>Ops demand layouts — loads want coalescing, matrix units impose their own — and <code>ttg.convert_layout</code> is the explicit, costly bridge.</li>
+    <li><strong>Linear layouts</strong> unify all of them as GF(2) linear maps. Your hardware's distribution scheme becomes a linear layout, and shared lowering code just works.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>Layout internals churn constantly upstream. Code against the linear-layout algebra (<code>toLinearLayout</code>), never against named-encoding internals — that's the difference between surviving upgrades and breaking on each one.</div>
+  <p class="dirs"><span class="d">dirs:</span> include/triton/Dialect/TritonGPU/IR · include/triton/Tools/LinearLayout.h · bin/triton-tensor-layout</p>
+</section>
+
+<!-- 8 · ch5 -->
+<section class="slide">
+  <p class="eyebrow">Part I · Chapter 05</p>
+  <h2>The Backend Contract</h2>
+  <ul class="ov">
+    <li>A backend = <code>compiler.py</code> with exactly one concrete <strong>BaseBackend</strong> + <code>driver.py</code> with exactly one concrete <strong>DriverBase</strong>.</li>
+    <li>Beyond the ABC, some members are required in practice: <code>pack_metadata</code>, <code>get_codegen_implementation</code>, <code>binary_ext</code>, <code>self.utils</code>, <code>self.launcher_cls</code>.</li>
+    <li>Three coupling levels: <code>TRITON_PLUGIN_DIRS</code> source plugins, pip-wheel entry points (<code>triton.backends</code> group), and the Triton 3.7 runtime extension API.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>"Exactly one concrete subclass" scans everything visible in your module — <code>from …nvidia.compiler import CUDABackend</code> at top level breaks discovery. Import modules, not classes.</div>
+  <p class="dirs"><span class="d">dirs:</span> python/triton/backends/{__init__,compiler,driver}.py · setup.py (BackendInstaller) · examples/plugins/</p>
+</section>
+
+<!-- 9 · ch6 -->
+<section class="slide">
+  <p class="eyebrow">Part II · Chapter 06</p>
+  <h2>Inside the NVIDIA Backend</h2>
+  <ul class="ov">
+    <li>The Python half is small; the substance is C++ dialects and passes exposed as <code>nvidia.passes.*</code>.</li>
+    <li>TTGIR is where generations diverge: pre-Ampere, Ampere/Hopper, and Blackwell take different pass sequences — a pattern to reuse if your hardware has generations.</li>
+    <li>Every headline feature — TMA, tensor cores, TMEM, warp specialization — is the same recipe: <strong>a dialect op + a lowering pass + (sometimes) driver support</strong>.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b><code>remove_layout_conversions</code> runs repeatedly on purpose: the pipeline's rhythm is <em>transform → clean up conversions → transform again</em>. Yours will need the same rhythm.</div>
+  <p class="dirs"><span class="d">dirs:</span> third_party/nvidia/backend/{compiler,driver}.py · lib/TritonNVIDIAGPUToLLVM · Dialect/{NVGPU,NVWS} · hopper/</p>
+</section>
+
+<!-- 10 · ch7 -->
+<section class="slide">
+  <p class="eyebrow">Part II · Chapter 07</p>
+  <h2>Inside the AMD Backend</h2>
+  <ul class="ov">
+    <li>Same stage skeleton, shared pass front — but its <strong>own pipeliner</strong>, its own layout-motion strategy, and an in-process toolchain (lld linked into the plugin vs NVIDIA's ptxas subprocess).</li>
+    <li>Per-arch <strong>feature predicates</strong> (pingpong on gfx942/950, async copy on gfx950/1250…) gate optimizations cleanly, each overridable by a knob.</li>
+    <li>Buffer ops show a full vertical slice: a frontend specialization hint (<code>tt.pointer_range=32</code>) → passes → codegen exploiting a hardware addressing mode.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>AMD is the second data point that separates <em>structure</em> (stages, layout cleanup, options) from <em>choice</em> (pipeliner, toolchain, scheduling). Copy the structure; make your own choices.</div>
+  <p class="dirs"><span class="d">dirs:</span> third_party/amd/backend/{compiler,driver}.py · lib/TritonAMDGPUTransforms (BlockPingpong, Pipeline) · lib/TritonAMDGPUToLLVM</p>
+</section>
+
+<!-- 11 · ch8 -->
+<section class="slide">
+  <p class="eyebrow">Part II · Chapter 08</p>
+  <h2>Shared Infrastructure You Should Reuse</h2>
+  <ul class="ov">
+    <li>Three reuse surfaces: the <strong>TritonGPU transform passes</strong>, the <strong>TritonGPU→LLVM pattern library</strong> (extension point: <code>TargetInfoBase</code>), and <strong>linear layouts</strong>.</li>
+    <li>Free analyses underneath — AxisInfo, Allocation, Membar — would each take months to rebuild correctly.</li>
+    <li>Highest-leverage move for SIMT targets: implement <code>TargetInfoBase</code> (a few dozen intrinsic-emitting methods) + <code>FMADotUtility</code> for a correct <code>tt.dot</code> on day one.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>Shared passes were battle-tested on exactly two architectures. Reuse first, measure, and replace only when you can name the hardware fact the shared pass can't express — AMD's pipeliner is the sanctioned worked example.</div>
+  <p class="dirs"><span class="d">dirs:</span> lib/Dialect/TritonGPU/Transforms · lib/Conversion/TritonGPUToLLVM · include/triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h</p>
+</section>
+
+<!-- 12 · ch9 -->
+<section class="slide">
+  <p class="eyebrow">Part II · Chapter 09</p>
+  <h2>The Runtime Side: Drivers and Launchers</h2>
+  <ul class="ov">
+    <li>The driver answers "is my hardware present?", loads binaries, and launches kernels — selected by the <strong>exactly-one-active</strong> rule (<code>is_active</code>, or <code>TRITON_DEFAULT_BACKEND</code>).</li>
+    <li>Much of the contract is <strong>implicit</strong>: <code>self.utils</code> (load_binary → module/function/regs/spills) and <code>self.launcher_cls</code> are hard-required but unenforced by any ABC.</li>
+    <li>Modern in-tree design: one generic C launcher compiled once, specialized per kernel <em>by data</em>, not by generated code.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>The base class raises <code>NotImplementedError</code> for profile scratch — your backend imports and launches fine, then fails the day someone turns on the profiler. Test the implicit contract deliberately.</div>
+  <p class="dirs"><span class="d">dirs:</span> python/triton/runtime/driver.py · python/triton/backends/driver.py · third_party/*/backend/driver.{py,c}</p>
+</section>
+
+<!-- 13 · ch10 -->
+<section class="slide">
+  <p class="eyebrow">Part II · Chapter 10</p>
+  <h2>Living with Upstream</h2>
+  <ul class="ov">
+    <li>The social contract, stated at meetups: priorities follow OpenAI's use cases; external backends are tested nightly but <strong>never gate releases</strong>; nobody upstream fixes your fork.</li>
+    <li>Three recurring taxes: Triton API churn, the <strong>LLVM pin</strong>, and layout-infrastructure churn.</li>
+    <li>Every survivor converges on: pin everything (<code>triton-hash.txt</code>), two-lane CI (pinned = required, main = canary), stay shaped like <code>third_party/&lt;name&gt;</code>, upstream aggressively.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>Two LLVMs in one process = TypeID clashes and baffling crashes — build against the <em>exact</em> LLVM commit of your target Triton. And a native pip wheel is bound to one Triton release: ship "wheel X for Triton X.Y", never "works with Triton".</div>
+  <p class="dirs"><span class="d">dirs:</span> cmake/llvm-hash.txt · docs/meetups/ · (pattern) triton-shared's triton-hash.txt</p>
+</section>
+
+<!-- 14 · ch11 -->
+<section class="slide">
+  <p class="eyebrow">Part III · Chapter 11</p>
+  <h2>A Tour of Real Third-Party Backends</h2>
+  <ul class="ov">
+    <li>Two independent decisions: <strong>structural</strong> (pip wheel · pinned-submodule plugin · disciplined fork) and <strong>architectural</strong> (where you exit the shared pipeline).</li>
+    <li>Three archetypes cover the ecosystem: reuse TritonGPU (<strong>Intel XPU</strong>), exit to Linalg/MemRef (<strong>triton-shared</strong>, Ascend, Hexagon), or own dialect on the vector stack (<strong>triton-cpu</strong>).</li>
+    <li>The archetype is dictated by hardware, not taste: SIMT machines want TritonGPU; NPUs/DSPs/CPUs want structured ops — where pointer→structured-access analysis becomes <em>the</em> hard problem.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>triton-shared's abandonment-and-rescue (Microsoft → Meta MTIA) is the sustainability lesson: a middle layer needs an anchor consumer, or pooled maintenance like FlagTree's ~15-vendor repo.</div>
+  <p class="dirs"><span class="d">repos:</span> microsoft/triton-shared · intel/intel-xpu-backend-for-triton · triton-lang/triton-cpu · triton-lang/triton-ext</p>
+</section>
+
+<!-- 15 · ch12 -->
+<section class="slide">
+  <p class="eyebrow">Part III · Chapter 12</p>
+  <h2>Scaffolding Your Plugin, Step by Step</h2>
+  <ul class="ov">
+    <li>Four artifacts: <code>backend/compiler.py</code>, <code>backend/driver.py</code>, a CMake project exporting <code>init_triton_mydev</code>, and <code>backend/name.conf</code>.</li>
+    <li>Fastest path = maximal reuse: shared TTIR passes verbatim, shared TTGIR pipeline with your conversion pass at the end, <code>TargetInfoBase</code> to unlock upstream lowering.</li>
+    <li>Build incrementally: vector add → masked ops → reductions → <code>tt.dot</code> via FMA fallback → shared-memory staging → your matrix unit → pipelining.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>Cache-key hygiene from day one: any env var or flag your stages read must flow into <code>backend.hash()</code> or the options dataclass — or users get stale cached binaries and bug reports you can't reproduce.</div>
+  <p class="dirs"><span class="d">layout:</span> backend/{name.conf,compiler.py,driver.py} · include/ + lib/ · python/triton_mydev.cc · tools/mydev-opt/ · triton-hash.txt</p>
+</section>
+
+<!-- 16 · ch13 -->
+<section class="slide">
+  <p class="eyebrow">Part III · Chapter 13</p>
+  <h2>The Optimization Playbook</h2>
+  <ul class="ov">
+    <li>Ordered by ROI: coalescing → conversion elimination → <strong>matrix-unit mapping</strong> → shared-memory staging — the first four deliver most of the performance, two are free with TritonGPU.</li>
+    <li>Pipelining is where vendors diverge most: NVIDIA rides the shared pipeliner, AMD wrote its own. Expect to face the same choice.</li>
+    <li>Triage before building: profile (proton) → count <code>convert_layout</code> ops → check vectorization widths in LLIR → then pick a recipe.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>The standing rule: adopt shared passes before writing your own — <em>every pass you copy is churn you now own</em>. Fork only when you can name the hardware fact the shared version can't express.</div>
+  <p class="dirs"><span class="d">dirs:</span> lib/Dialect/TritonGPU/Transforms/Pipeliner · */AccelerateMatmul.cpp · */DotOpToLLVM · third_party/amd/…/ConvertToBufferOps.cpp</p>
+</section>
+
+<!-- 17 · ch14 -->
+<section class="slide">
+  <p class="eyebrow">Part III · Chapter 14</p>
+  <h2>Best Practices, Testing, and Shipping</h2>
+  <ul class="ov">
+    <li>Test at four levels: lit/FileCheck on passes via your own <code>mydev-opt</code> → IR-stage tests (IRSource) → upstream's Python suite on your device → end-to-end workloads (tutorials, Inductor).</li>
+    <li>CI has two spines: a <strong>required</strong> job against your pinned Triton, and a <strong>canary</strong> against upstream main — because upstream will never gate on you.</li>
+    <li>Ship like the ecosystem expects: pinned hashes bumped deliberately, wheels matched to Triton releases, proton supported, an ARCHITECTURE.md explaining your decisions.</li>
+  </ul>
+  <div class="mind"><b>Keep in mind</b>Every serious backend ships a <code>&lt;name&gt;-opt</code> tool from day one — it decouples pass testing from the Python runtime and is two lines to wire up.</div>
+  <p class="dirs"><span class="d">dirs:</span> test/lit.cfg.py · bin/RegisterTritonDialects.h · python/triton/_filecheck.py</p>
+</section>
+
+<!-- 18 · close -->
+<section class="slide">
+  <p class="eyebrow">Closing</p>
+  <h2>The whole course in three sentences</h2>
+  <ul class="ov">
+    <li>A backend is a <strong>small Python contract</strong> around a <strong>C++ library of MLIR passes</strong> — and the two in-tree backends are complete worked examples of it.</li>
+    <li><strong>Reuse before you build</strong>: shared passes, the pattern library via TargetInfoBase, linear layouts — every pass you copy is churn you own.</li>
+    <li>Treat upstream as weather: <strong>pin, test in two lanes, stay third_party-shaped</strong>, and upstream what you can.</li>
+  </ul>
+  <p class="lede" style="margin-top:1.6rem">Full course, with all the code and IR: <a href="index.html" style="color:var(--teal)">rock42069.github.io/triton-plugin-course</a></p>
+</section>
+
+</div>
+
+<p class="brand-foot"><a href="index.html">Ψ triton-plugin-course</a></p>
+<div class="hud">
+  <button id="prev" aria-label="Previous slide">←</button>
+  <span id="count">1 / 18</span>
+  <button id="next" aria-label="Next slide">→</button>
+</div>
+
+<script>
+const slides = [...document.querySelectorAll(".slide")];
+let i = Math.min(Math.max((parseInt(location.hash.slice(1)) || 1) - 1, 0), slides.length - 1);
+function show(n) {
+  i = Math.min(Math.max(n, 0), slides.length - 1);
+  slides.forEach((s, k) => s.classList.toggle("active", k === i));
+  document.getElementById("count").textContent = (i + 1) + " / " + slides.length;
+  document.getElementById("bar").style.width = ((i + 1) / slides.length * 100) + "%";
+  history.replaceState(null, "", "#" + (i + 1));
+}
+document.getElementById("next").addEventListener("click", () => show(i + 1));
+document.getElementById("prev").addEventListener("click", () => show(i - 1));
+addEventListener("keydown", e => {
+  if (["ArrowRight", " ", "PageDown"].includes(e.key)) { e.preventDefault(); show(i + 1); }
+  if (["ArrowLeft", "PageUp"].includes(e.key)) { e.preventDefault(); show(i - 1); }
+  if (e.key === "Home") show(0);
+  if (e.key === "End") show(slides.length - 1);
+});
+let tx = null;
+addEventListener("touchstart", e => tx = e.touches[0].clientX);
+addEventListener("touchend", e => {
+  if (tx === null) return;
+  const dx = e.changedTouches[0].clientX - tx;
+  if (Math.abs(dx) > 50) show(i + (dx < 0 ? 1 : -1));
+  tx = null;
+});
+show(i);
+</script>
+</body>
+</html>
